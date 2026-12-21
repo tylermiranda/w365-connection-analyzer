@@ -384,12 +384,22 @@ export class GlobeController {
     const nextH = Math.round(rect.height);
     if (nextW <= 0 || nextH <= 0) return;
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-    if (nextW === this.width && nextH === this.height && nextDpr === this.dpr) return;
+    const targetBufW = Math.round(nextW * nextDpr);
+    const targetBufH = Math.round(nextH * nextDpr);
+    if (
+      nextW === this.width &&
+      nextH === this.height &&
+      nextDpr === this.dpr &&
+      this.canvas.width === targetBufW &&
+      this.canvas.height === targetBufH
+    ) {
+      return;
+    }
     this.width = nextW;
     this.height = nextH;
     this.dpr = nextDpr;
-    this.canvas.width = Math.round(nextW * nextDpr);
-    this.canvas.height = Math.round(nextH * nextDpr);
+    this.canvas.width = targetBufW;
+    this.canvas.height = targetBufH;
   }
 
   private startLoop(): void {

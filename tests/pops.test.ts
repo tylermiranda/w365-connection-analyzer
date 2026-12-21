@@ -409,12 +409,16 @@ describe("PoP merge precedence, 3-hop host routing, redaction & UI rendering", (
     }
   });
 
-  it("prevents HiDPI ResizeObserver infinite canvas growth by keeping #globe-canvas out-of-flow inside a bounded .globe-viewport", () => {
+  it("prevents HiDPI ResizeObserver infinite canvas growth and resizes fresh remounted canvases", () => {
     const css = readFileSync(resolve(process.cwd(), "src/client/styles/main.css"), "utf8");
     const canvasBlock = css.match(/#globe-canvas\s*\{[^}]*\}/)?.[0] ?? "";
     const viewportBlock = css.match(/\.globe-viewport\s*\{[^}]*\}/)?.[0] ?? "";
     expect(canvasBlock).toContain("position: absolute");
     expect(canvasBlock).toContain("inset: 0");
     expect(viewportBlock).toMatch(/\bheight\s*:/);
+
+    const globeSrc = readFileSync(resolve(process.cwd(), "src/client/ui/globe-canvas.ts"), "utf8");
+    expect(globeSrc).toContain("this.canvas.width === targetBufW");
+    expect(globeSrc).toContain("this.canvas.height === targetBufH");
   });
 });
