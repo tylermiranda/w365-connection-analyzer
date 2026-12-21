@@ -1,0 +1,22 @@
+{
+  "name": "w365-connection-analyzer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "hash:scripts": "node scripts/generate-script-hashes.mjs",
+    "dev": "npm run hash:scripts && vite",
+    "dev:worker": "npm run build && wrangler dev --local --port 8787",
+    "build": "npm run hash:scripts && vite build",
+    "typecheck": "npm run hash:scripts && tsc --noEmit && tsc -p tsconfig.worker.json --noEmit",
+    "test": "npm run hash:scripts && vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250501.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4",
+    "wrangler": "^4.16.0"
+  }
+}

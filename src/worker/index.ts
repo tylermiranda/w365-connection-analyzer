@@ -1,0 +1,54 @@
+import { handleAnalyze } from "./ai";
+import { handleEdge, handleHealth, handleSpeed, jsonResponse, type WorkerEnv } from "./edge";
+import {
+  handleCreateSession,
+  handleGetSession,
+  handleUploadSession,
+  purgeExpiredRows,
+} from "./sessions";
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    if (pathname === "/api/health" && request.method === "GET") {
+      return handleHealth(env);
+    }
+
+    if (pathname === "/api/edge" && request.method === "GET") {
+      return handleEdge(request);
+    }
+
+    if (pathname === "/api/speed" && request.method === "GET") {
+      return handleSpeed(request);
+    }
+
+    if (pathname === "/api/sessions" && request.method === "POST") {
+      ctx.waitUntil(purgeExpiredRows(env.DB, Math.floor(Date.now() / 1000)).catch(() => {}));
+      return handleCreateSession(env);
+    }
+
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([a-f0-9]+)$/i);
+    if (sessionMatch) {
+      const sessionId = sessionMatch[1];
+      if (request.method === "PUT") {
+        return handleUploadSession(request, env, sessionId);
+      }
+      if (request.method === "GET") {
+        return handleGetSession(request, env, sessionId);
+      }
+      return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
+    }
+
+    if (pathname === "/api/analyze" && request.method === "POST") {
+      return handleAnalyze(request, env);
+    }
+
+    if (pathname.startsWith("/api/")) {
+      return jsonResponse({ ok: false, error: "Not found." }, 404);
+    }
+
+    return env.ASSETS.fetch(request);
+  },
+};

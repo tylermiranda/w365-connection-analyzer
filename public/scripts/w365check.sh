@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# W365 & Citrix Connection Analyzer - Transparent Local Companion Script (macOS/POSIX)
+#
+# Transparency & Privacy Guarantees:
+# - Plain text and SHA-256 verifiable at https://w365check.tylermiranda.com
+# - Zero admin rights required; zero third-party installs; zero credentials touched.
+# - Never collects your OS username or Wi-Fi SSID name.
+# - Tests raw UDP 3478 (W365 Shortpath STUN), raw UDP 443 (Citrix EDT DTLS 1.2),
+#   HDX Direct STUN NAT mapping, TLS cert issuers (SSL inspection check),
+#   Path MTU, default gateway RTT, proxy config, and macOS Windows App / Citrix Workspace versions.
+# ==============================================================================
+set -euo pipefail
+
+SESSION=""
+TOKEN=""
+PROFILE="all"
+WORKSPACE_FQDN=""
+NETSCALER_FQDN=""
+NO_UPLOAD="0"
+DRY_RUN_JSON="0"
+API_BASE="https://w365check.tylermiranda.com"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --session) SESSION="${2:-}"; shift 2 ;;
+    --token) TOKEN="${2:-}"; shift 2 ;;
+    --profile) PROFILE="$(printf '%s' "${2:-all}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
+    --workspace-fqdn) WORKSPACE_FQDN="${2:-}"; shift 2 ;;
+    --netscaler-fqdn) NETSCALER_FQDN="${2:-}"; shift 2 ;;
+    --no-upload) NO_UPLOAD="1"; shift ;;
+    --dry-run-json) DRY_RUN_JSON="1"; NO_UPLOAD="1"; shift ;;
+    --api-base) API_BASE="${2:-$API_BASE}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: bash w365check.sh [--session ID --token TOK] [--profile all|w365|citrix] [--workspace-fqdn FQDN] [--netscaler-fqdn FQDN] [--no-upload] [--dry-run-json]"
+      exit 0
+      ;;
+    *) shift ;;
+  esac
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "Error: python3 is required to run raw UDP STUN/DTLS and TLS probes." >&2
+  exit 1
+fi
+
+OUT_FILE="w365check-results.json"
+
+python3 - "$PROFILE" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
+import datetime, json, os, platform, re, shutil, socket, ssl, struct, subprocess, sys, time
+
+profile, workspace_fqdn, netscaler_fqdn, dry_run_flag, out_file = sys.argv[1:6]
+dry_run = dry_run_flag == "1"
+started_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+checks = []
+
+TRUSTED_ISSUERS = (
+    "Microsoft", "DigiCert", "GlobalSign", "Sectigo", "Entrust",
+    "Baltimore", "Let's Encrypt", "Amazon", "Google Trust", "Cloudflare",
+    "Go Daddy", "GoDaddy", "Starfield", "Comodo", "USERTrust", "IdenTrust", "QuoVadis",
+)
+
+def add_check(cid, category, name, target, protocol, status, latency_ms,
+              tls_inspection="not_applicable", tls_issuer=None, summary="", remediation=None, soft=False):
+    checks.append({
+        "id": cid,
+        "origin": "local_script",
+        "category": category,
+        "name": name,
+        "target": target,
+        "protocol": protocol,
+        "status": status,
+        "latencyMs": latency_ms,
+        "tlsInspection": tls_inspection,
+        "tlsIssuer": tls_issuer,
+        "summary": summary,
+        "remediation": remediation,
+        "softCheck": soft,
+        "hostOnly": False,
+    })
+    if not dry_run:
+        lat = f"{latency_ms} ms" if latency_ms is not None else "n/a"
+        print(f"  [{status.upper():4s}] {name} ({lat}) - {summary}")
+
+def resolve_ipv4(host):
+    # Portable DNS fallback: dig -> nslookup -> python3 socket.getaddrinfo
+    if shutil.which("dig"):
+        try:
+            out = subprocess.check_output(["dig", "+short", "+time=2", host, "A"], stderr=subprocess.DEVNULL, text=True).strip().splitlines()
+            for line in out:
+                if re.match(r"^\d+\.\d+\.\d+\.\d+$", line.strip()):
+                    return line.strip()
+        except Exception:
+            pass
+    if shutil.which("nslookup"):
+        try:
+            out = subprocess.check_output(["nslookup", host], stderr=subprocess.DEVNULL, text=True)
+            ips = re.findall(r"Address:\s*(\d+\.\d+\.\d+\.\d+)", out)
+            if len(ips) >= 2:
+                return ips[-1]
+        except Exception:
+            pass
+    try:
+        return socket.gethostbyname(host)
+    except Exception:
+        return None
+
+def probe_tls(cid, category, name, host, remediation):
+    t0 = time.monotonic()
+    ctx = ssl.create_default_context()
+    try:
+        with socket.create_connection((host, 443), timeout=4.5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=host) as s:
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                cert = s.getpeercert()
+                issuer_parts = [v for rdn in cert.get("issuer", ()) for (_, v) in rdn]
+                issuer = ", ".join(issuer_parts)
+                trusted = any(t.lower() in issuer.lower() for t in TRUSTED_ISSUERS)
+                tls_state = "direct" if trusted else "inspected"
+                status = "fail" if not trusted else ("warn" if ms > 220 else "pass")
+                summary = (
+                    f"Direct uninspected TLS 443 handshake verified ({ms} ms)."
+                    if trusted
+                    else f"TLS issuer appears to be a corporate proxy/SWG ({issuer}). Bypass SSL inspection for {host}."
+                )
+                add_check(cid, category, name, host, "TCP 443", status, ms, tls_state, issuer, summary, remediation)
+    except Exception as exc:
+        add_check(cid, category, name, host, "TCP 443", "fail", None, "unverified", None,
+                  f"TLS/TCP 443 check failed: {exc}", remediation)
+
+def invoke_stun(sock, host, port):
+    ip = resolve_ipv4(host)
+    if not ip:
+        return {"ok": False, "rttMs": None, "mapped": None, "ip": None, "err": "DNS failed"}
+    txid = os.urandom(12)
+    req = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + txid
+    t0 = time.monotonic()
+    try:
+        sock.sendto(req, (ip, port))
+        data, _ = sock.recvfrom(1024)
+        ms = round((time.monotonic() - t0) * 1000, 1)
+        if len(data) < 20 or data[0:2] != b"\x01\x01" or data[8:20] != txid:
+            return {"ok": False, "rttMs": ms, "mapped": None, "ip": ip, "err": "Invalid STUN response"}
+        mapped = None
+        off = 20
+        while off + 4 <= len(data):
+            atype, alen = struct.unpack("!HH", data[off:off+4])
+            if atype == 0x0020 and alen >= 8 and off + 4 + alen <= len(data):
+                fam = data[off + 5]
+                if fam == 0x01:
+                    xport = struct.unpack("!H", data[off+6:off+8])[0] ^ 0x2112
+                    xip = struct.unpack("!I", data[off+8:off+12])[0] ^ 0x2112A442
+                    mapped = f"{socket.inet_ntoa(struct.pack('!I', xip))}:{xport}"
+            off += 4 + alen + ((4 - (alen % 4)) % 4)
+        return {"ok": True, "rttMs": ms, "mapped": mapped, "ip": ip, "err": None}
+    except Exception as exc:
+        return {"ok": False, "rttMs": None, "mapped": None, "ip": ip, "err": str(exc)}
+
+def probe_dtls_udp443(cid, category, name, host, remediation):
+    ip = resolve_ipv4(host)
+    if not ip:
+        add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", None,
+                  summary="DNS resolution failed for UDP 443 EDT probe.", remediation=remediation, soft=True)
+        return
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(2.8)
+    try:
+        rand = os.urandom(32)
+        ciphers = struct.pack("!HHH", 4, 0xC02F, 0xC030)
+        body = b"\xfe\xfd" + rand + b"\x00\x00" + ciphers + b"\x01\x00"
+        blen = len(body).to_bytes(3, "big")
+        hs = struct.pack("!B3sH3s3s", 1, blen, 0, b"\x00\x00\x00", blen) + body
+        rec = struct.pack("!BHH6sH", 22, 0xFEFD, 0, b"\x00\x00\x00\x00\x00\x00", len(hs)) + hs
+        t0 = time.monotonic()
+        sock.sendto(rec, (ip, 443))
+        resp, _ = sock.recvfrom(2048)
+        ms = round((time.monotonic() - t0) * 1000, 1)
+        if len(resp) >= 14 and resp[0] == 22 and resp[1:3] == b"\xfe\xfd":
+            add_check(cid, category, name, f"{host}:443", "UDP 443 (DTLS 1.2)", "pass", ms,
+                      tls_inspection="direct", summary=f"Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ({ms} ms via {ip}).", soft=True)
+        else:
+            add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", ms,
+                      summary="Unexpected UDP 443 reply; Citrix may fall back to TCP 443.", remediation=remediation, soft=True)
+    except Exception:
+        add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", None,
+                  summary="UDP 443 DTLS probe timed out; Citrix sessions will fall back to TCP 443.", remediation=remediation, soft=True)
+    finally:
+        sock.close()
+
+os_name = f"{platform.system()} {platform.release()}"
+hostname = socket.gethostname()
+win_app_ver = None
+cwa_ver = None
+proxy_configured = False
+
+if platform.system() == "Darwin" and not dry_run:
+    for app_path, target in [
+        ("/Applications/Windows App.app/Contents/Info.plist", "win"),
+        ("/Applications/Citrix Workspace.app/Contents/Info.plist", "cwa"),
+    ]:
+        if os.path.exists(app_path):
+            try:
+                v = subprocess.check_output(["defaults", "read", app_path, "CFBundleShortVersionString"], stderr=subprocess.DEVNULL, text=True).strip()
+                if target == "win": win_app_ver = v
+                else: cwa_ver = v
+            except Exception:
+                pass
+    try:
+        sc = subprocess.check_output(["scutil", "--proxy"], stderr=subprocess.DEVNULL, text=True)
+        proxy_configured = ("HTTPEnable : 1" in sc) or ("ProxyAutoConfigEnable : 1" in sc)
+    except Exception:
+        pass
+
+stun_results = []
+nat_type = "unknown"
+
+if dry_run:
+    add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478", "UDP 3478", "pass", 22.0, "not_applicable", None, "Dry-run synthetic check.", soft=True)
+    add_check("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net:443", "UDP 443 (DTLS 1.2)", "pass", 24.0, "direct", "DigiCert", "Dry-run synthetic check.", soft=True)
+    nat_type = "endpoint_independent"
+else:
+    print("\nW365 & Citrix Connection Analyzer (macOS/POSIX Companion Script)")
+    print("Read-only diagnostics | Zero credentials | Never collects OS username or Wi-Fi SSID\n")
+
+    if profile in ("all", "w365"):
+        probe_tls("L-W365-RDWEB-TLS", "w365_native", "W365 Web Feed TLS & Cert", "rdweb.wvd.microsoft.com",
+                  "Allow TCP 443 to *.wvd.microsoft.com without TLS inspection.")
+        probe_tls("L-W365-GW-TLS", "w365_native", "W365 AFD Gateway TLS & Cert", "afdfp-rdgateway-r1.wvd.microsoft.com",
+                  "Bypass SSL inspection on *.wvd.microsoft.com.")
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(2.8)
+        r = invoke_stun(s, "world.relay.avd.microsoft.com", 3478)
+        s.close()
+        if r["ok"]:
+            add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478",
+                      "UDP 3478", "pass", r["rttMs"], summary=f"Raw UDP 3478 STUN binding succeeded ({r['rttMs']} ms via {r['ip']}).", soft=True)
+        else:
+            add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478",
+                      "UDP 3478", "warn", None, summary=f"Raw UDP 3478 timed out ({r['err']}); W365 will fall back to TCP 443.",
+                      remediation="Allow outbound UDP 3478 to 51.5.0.0/16.", soft=True)
+
+    if profile in ("all", "citrix"):
+        probe_tls("L-CTX-ACCOUNTS-TLS", "citrix_gateway", "Citrix Accounts TLS & Cert", "accounts.cloud.com",
+                  "Allow TCP 443 to accounts.cloud.com without SSL inspection.")
+        probe_tls("L-CTX-POP-TLS", "citrix_gateway", "Citrix Gateway PoP TLS & Cert", "global.g.nssvc.net",
+                  "Allow TCP/UDP 443 to *.g.nssvc.net (+ *.akadns.net) without TLS inspection.")
+        probe_dtls_udp443("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net",
+                          "Allow outbound UDP 443 (DTLS 1.2) to *.g.nssvc.net.")
+        probe_dtls_udp443("L-CTX-EDT-SC-UDP443", "citrix_gateway", "Citrix Service Continuity EDT", "global-s.g.nssvc.net",
+                          "Allow outbound UDP 443 (DTLS 1.2) to global-s.g.nssvc.net.")
+
+        shared = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        shared.settimeout(2.5)
+        mapped_set = set()
+        fastest = None
+        for h, p in [("stun.cloud.com", 3478), ("stun.cloudflare.com", 3478), ("stun.l.google.com", 19302)]:
+            res = invoke_stun(shared, h, p)
+            stun_results.append({
+                "server": f"{h}:{p}",
+                "reachable": bool(res["ok"]),
+                "rttMs": res["rttMs"],
+                "mappedAddress": res["mapped"],
+            })
+            if res["ok"]:
+                if fastest is None or res["rttMs"] < fastest:
+                    fastest = res["rttMs"]
+                if res["mapped"]:
+                    mapped_set.add(res["mapped"])
+        shared.close()
+
+        ok_cnt = sum(1 for x in stun_results if x["reachable"])
+        if ok_cnt == 0:
+            nat_type = "blocked"
+            add_check("L-CTX-HDX-STUN", "citrix_hdx_direct", "HDX Direct Raw STUN & NAT Mapping",
+                      "stun.cloud.com / cloudflare / google", "UDP 3478 / 19302", "warn", None,
+                      summary="All 3 Citrix HDX Direct STUN servers timed out over UDP.", remediation="Allow outbound UDP 3478 and 19302.", soft=True)
+        else:
+            nat_type = "endpoint_independent" if len(mapped_set) <= 1 else "symmetric"
+            st = "pass" if nat_type == "endpoint_independent" else "warn"
+            fb = " Primary stun.cloud.com timed out; official fallback STUN servers replied cleanly." if (not stun_results[0]["reachable"] and ok_cnt >= 1) else ""
+            add_check("L-CTX-HDX-STUN", "citrix_hdx_direct", "HDX Direct Raw STUN & NAT Mapping",
+                      f"STUN UDP 3478 / 19302 ({ok_cnt}/3)", "UDP 3478 / 19302", st, fastest,
+                      summary=f"NAT classified as {nat_type} ({ok_cnt}/3 STUN servers replied, {fastest} ms).{fb}", soft=True)
+
+    if workspace_fqdn:
+        probe_tls("L-CTX-CUSTOM-WS-TLS", "citrix_custom", "Custom Citrix Workspace TLS", workspace_fqdn,
+                  f"Allow TCP 443 to {workspace_fqdn} without TLS inspection.")
+    if netscaler_fqdn:
+        probe_tls("L-CTX-CUSTOM-NS-TLS", "citrix_custom", "Custom NetScaler Gateway TLS", netscaler_fqdn,
+                  f"Allow TCP 443 to {netscaler_fqdn} without TLS inspection.")
+        probe_dtls_udp443("L-CTX-CUSTOM-NETSCALER-UDP", "citrix_custom", "Custom NetScaler Gateway EDT", netscaler_fqdn,
+                          f"Allow outbound UDP 443 (DTLS 1.2) to {netscaler_fqdn}.")
+
+completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+report = {
+    "schemaVersion": "1.0",
+    "context": {
+        "profile": profile,
+        "workspaceFqdn": workspace_fqdn,
+        "netscalerFqdn": netscaler_fqdn,
+        "startedAt": started_at,
+        "completedAt": completed_at,
+        "sources": ["local_script"],
+    },
+    "edge": None,
+    "speed": None,
+    "webrtc": {
+        "natType": nat_type,
+        "reflexiveIps": [],
+        "hasIpv4": True,
+        "hasIpv6": False,
+        "stunResults": stun_results,
+    } if stun_results or dry_run else None,
+    "localClient": {
+        "osName": os_name,
+        "deviceHostname": hostname,
+        "proxyConfigured": proxy_configured,
+        "windowsAppVersion": win_app_ver,
+        "citrixWorkspaceVersion": cwa_ver,
+        "hostMode": False,
+    },
+    "checks": checks,
+}
+
+with open(out_file, "w", encoding="utf-8") as f:
+    json.dump(report, f, indent=2)
+
+if dry_run:
+    print(json.dumps(report))
+else:
+    print(f"\nSaved local report: {out_file}")
+PYEOF
+
+if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
+  UPLOAD_URL="${API_BASE%/}/api/sessions/${SESSION}"
+  echo "Uploading ephemeral results (15-min TTL) to ${UPLOAD_URL} ..."
+  if curl -fsS -X PUT "$UPLOAD_URL" \
+    -H "Content-Type: application/json; charset=utf-8" \
+    -H "X-Write-Token: ${TOKEN}" \
+    --data-binary "@${OUT_FILE}" >/dev/null; then
+    echo "Uploaded! Check your open browser tab to view the merged report."
+  else
+    echo "Auto-upload failed. Drag and drop ${OUT_FILE} directly into ${API_BASE}." >&2
+  fi
+fi

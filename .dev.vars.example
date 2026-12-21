@@ -1,0 +1,3 @@
+# Local Wrangler dev only (Cloudflare official Invisible Turnstile dummy secret)
+TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
+IP_HASH_SALT=local-dev-salt-change-in-production

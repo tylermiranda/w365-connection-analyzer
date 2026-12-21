@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "w365check",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-01-15",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*"]
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "w365check_db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "AI_DAILY_NEURON_CAP": "8000",
+    "AI_RATE_LIMIT_PER_HOUR": "20",
+    "SESSION_TTL_SECONDS": "900",
+    "TURNSTILE_SITE_KEY": "1x00000000000000000000BB",
+    "APP_ORIGIN": "https://w365check.tylermiranda.com"
+  }
+}
