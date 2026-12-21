@@ -1313,16 +1313,55 @@ $report = [ordered]@{
 }
 
 $json = $report | ConvertTo-Json -Depth 8 -Compress
+$prettyJson = $report | ConvertTo-Json -Depth 8
 $outFileName = if ($HostMode) { "w365check-host-results.json" } else { "w365check-results.json" }
-$outFile = Join-Path (Get-Location) $outFileName
-if (Test-Path -LiteralPath $outFile) {
-  $existingItem = Get-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
-  if ($existingItem -and (($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
-    Write-Host "Refusing to write output: $outFile is a symbolic link or reparse point." -ForegroundColor Red
-    exit 1
+
+function Get-OutputDirectoryCandidates {
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $userProfile = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $env:USERPROFILE
+  } else {
+    [Environment]::GetFolderPath("UserProfile")
+  }
+  if (-not [string]::IsNullOrWhiteSpace($userProfile)) {
+    $downloads = Join-Path $userProfile "Downloads"
+    if (Test-Path -LiteralPath $downloads) { [void]$dirs.Add($downloads) }
+    if (Test-Path -LiteralPath $userProfile) { [void]$dirs.Add($userProfile) }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($env:TEMP) -and (Test-Path -LiteralPath $env:TEMP)) {
+    [void]$dirs.Add($env:TEMP)
+  }
+  if ($dirs.Count -eq 0) {
+    [void]$dirs.Add([System.IO.Path]::GetTempPath())
+  }
+  return @($dirs)
+}
+
+$outFile = $null
+$writeErr = $null
+foreach ($outDir in @(Get-OutputDirectoryCandidates)) {
+  $candidate = Join-Path $outDir $outFileName
+  if (Test-Path -LiteralPath $candidate) {
+    $existingItem = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+    if ($existingItem -and (($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+      Write-Host "Refusing to write output: $candidate is a symbolic link or reparse point." -ForegroundColor Red
+      exit 1
+    }
+  }
+  try {
+    [System.IO.File]::WriteAllText($candidate, $prettyJson, (New-Object System.Text.UTF8Encoding($false)))
+    $outFile = $candidate
+    break
+  } catch {
+    $writeErr = $_.Exception.Message
   }
 }
-[System.IO.File]::WriteAllText($outFile, ($report | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+
+if ($null -eq $outFile) {
+  Write-Host ("Could not save local report to user profile or temp folder: " + $writeErr) -ForegroundColor Red
+  exit 1
+}
+
 try {
   $acl = Get-Acl -LiteralPath $outFile
   $acl.SetAccessRuleProtection($true, $false)

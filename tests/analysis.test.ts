@@ -1129,6 +1129,11 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(out).toContain(
       "MANUAL=https://w365check.tylermiranda.com/#upload=0123456789abcdef01234567&token=tok_abcdefghijklmnopqrstuv&slot=host",
     );
+
+    // Ensure report is saved under user profile (Downloads -> USERPROFILE -> TEMP), never Get-Location / C:\
+    expect(ps1).not.toContain("Join-Path (Get-Location)");
+    expect(ps1).toContain("Get-OutputDirectoryCandidates");
+    expect(ps1).toContain('Join-Path $userProfile "Downloads"');
   });
 
   it("parses #upload= fragment links and renders the manual session upload modal", () => {

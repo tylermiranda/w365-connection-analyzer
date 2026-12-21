@@ -46,7 +46,15 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
-OUT_FILE="w365check-results.json"
+if [[ "$DRY_RUN_JSON" == "1" ]]; then
+  OUT_FILE="w365check-results.json"
+elif [[ -n "${HOME:-}" && -d "$HOME/Downloads" && -w "$HOME/Downloads" ]]; then
+  OUT_FILE="$HOME/Downloads/w365check-results.json"
+elif [[ -n "${HOME:-}" && -d "$HOME" && -w "$HOME" ]]; then
+  OUT_FILE="$HOME/w365check-results.json"
+else
+  OUT_FILE="${TMPDIR:-/tmp}/w365check-results.json"
+fi
 
 python3 - "$PROFILE" "$PLUGINS" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
 import datetime, glob, json, os, platform, re, socket, ssl, stat, struct, subprocess, sys, time

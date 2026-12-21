@@ -186,7 +186,7 @@ export function renderDeepScanDialogInner(
             </li>
             <li>
               <strong>Run offline with <code class="mono">${offlineFlag}</code>:</strong>
-              This skips the web upload and saves <code class="mono">${outFileName}</code> in your current folder.
+              This skips the web upload and saves <code class="mono">${outFileName}</code> in your Downloads folder (or user profile).
               <div class="cmd-box" style="margin:6px 0 0;">
                 <code class="cmd-code" id="deep-scan-offline-cmd-text">${escapeHtml(offlineCmd)}</code>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-copy-offline">
