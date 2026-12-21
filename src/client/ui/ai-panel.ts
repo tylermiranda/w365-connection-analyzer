@@ -47,6 +47,11 @@ export function renderAiAndExportCard(
         ? `${state.lastResponse.message ?? "Workers AI unavailable."}\n\n${deterministicPreview}`
         : deterministicPreview;
 
+  const isCached = Boolean(state.lastResponse?.ok && state.lastResponse.cached);
+  const isGuardrailBlock =
+    state.lastResponse?.reason === "off_topic_or_blocked" ||
+    state.lastResponse?.reason === "cooldown_active";
+
   const ctaLabel =
     state.tab === "summary"
       ? "Generate AI Root-Cause Summary"
@@ -58,11 +63,14 @@ export function renderAiAndExportCard(
     <section class="rail-card" id="assistant-section" data-tour-target="assistant" aria-label="Diagnostic Assistant and Exports">
       <div class="rail-head">
         <h3 class="rail-title">Diagnostic Assistant &amp; Exports</h3>
-        ${
-          state.budgetRemainingPct !== null
-            ? `<span class="mono" style="font-size:11px; color:var(--quiet);">Free quota ${state.budgetRemainingPct}%</span>`
-            : ""
-        }
+        <div style="display:flex; align-items:center; gap:8px;">
+          ${isCached ? `<span class="sha-badge" title="Served from 15-minute cache (0 neurons)">Cached</span>` : ""}
+          ${
+            state.budgetRemainingPct !== null
+              ? `<span class="mono" style="font-size:11px; color:var(--quiet);">Free quota ${state.budgetRemainingPct}%</span>`
+              : ""
+          }
+        </div>
       </div>
 
       <div class="underline-tabs" role="tablist">
@@ -78,13 +86,17 @@ export function renderAiAndExportCard(
                 (q) => `<button type="button" class="qa-chip" data-qa-preset="${escapeHtml(q)}">${escapeHtml(q)}</button>`,
               ).join("")}
             </div>
-            <div class="qa-row">
-              <input type="text" id="ai-question-input" placeholder="Ask about your scan..." value="${escapeHtml(state.question)}" />
+            <div class="qa-row" style="flex-direction:column; gap:4px;">
+              <input type="text" id="ai-question-input" maxlength="220" placeholder="Ask about W365, Citrix EDT, ports, TLS, or a check..." value="${escapeHtml(state.question)}" />
+              <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--quiet);">
+                <span>Scan &amp; connectivity questions only</span>
+                <span class="mono" id="ai-question-count">${state.question.length}/220</span>
+              </div>
             </div>`
           : ""
       }
 
-      <div class="ai-output" id="ai-output-box">${escapeHtml(aiText)}</div>
+      <div class="ai-output${isGuardrailBlock ? " ai-output-guardrail" : ""}" id="ai-output-box">${escapeHtml(aiText)}</div>
 
       <div style="display:flex; gap:8px; margin-bottom:4px;">
         <button type="button" class="btn btn-primary btn-sm" id="btn-run-ai" style="flex:1;" ${!hasScan || state.loading ? "disabled" : ""}>

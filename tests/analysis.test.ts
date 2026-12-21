@@ -16,7 +16,8 @@ import {
   buildHomeOneLiner,
   renderCompanionCard,
 } from "../src/client/ui/companion-panel";
-import { DOC_LINKS } from "../src/client/config";
+import { buildAiScanSnapshot } from "../src/client/analysis/ai-snapshot";
+import { DOC_LINKS, REPO_URL } from "../src/client/config";
 import { validateCustomFqdn } from "../src/shared/fqdn";
 import { DEFAULT_ENABLED_PLUGINS, type ScanReport } from "../src/shared/types";
 
@@ -429,5 +430,29 @@ describe("Optional VDI Plugin Scoring, HostMode Isolation & Export", () => {
 
     const md = buildItMarkdownSummary(r, analysis, true);
     expect(md).toContain("- **VDI Plugins**: Zoom VDI: v6.2.10 | Teams SlimCore: Ready (on-demand MSIX)");
+  });
+});
+
+describe("GitHub Repo Link & Structured AI Snapshot", () => {
+  it("points REPO_URL directly at the project repository and strips sensitive fields in buildAiScanSnapshot", () => {
+    expect(REPO_URL).toBe("https://github.com/tylermiranda/w365-connection-analyzer");
+    const r = sampleReport();
+    r.checks.push({
+      id: "B-CTX-CUSTOM-NETSCALER",
+      origin: "browser",
+      category: "citrix_custom",
+      name: "Custom NetScaler",
+      target: "secret-gw.internal.example",
+      protocol: "TCP 443",
+      status: "pass",
+      latencyMs: 32,
+      tlsInspection: "direct",
+      summary: "Reachable.",
+    });
+    const snap = buildAiScanSnapshot(r, analyzeScanReport(r), true);
+    expect("ip" in (snap.edge ?? {})).toBe(false);
+    const custom = snap.checks.find((c) => c.id === "B-CTX-CUSTOM-NETSCALER");
+    expect(custom?.target).toBe("custom-target");
+    expect(snap.overallScore).toBe(100);
   });
 });

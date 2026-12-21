@@ -1,5 +1,6 @@
 import type { SessionCreateResponse, SessionGetResponse } from "../shared/types";
-import { jsonResponse, type WorkerEnv } from "./edge";
+import { jsonResponse, timingSafeEqual, type WorkerEnv } from "./edge";
+import { extractCfGeo, recordTelemetryEvent } from "./telemetry";
 
 const MAX_PAYLOAD_BYTES = 262_144; // 256 KB strict cap
 const SESSION_ID_PATTERN = /^[a-f0-9]{16,64}$/i;
@@ -20,23 +21,21 @@ function randomHex(byteCount: number): string {
     .join("");
 }
 
-function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
 export async function purgeExpiredRows(db: D1Database, nowSec: number): Promise<void> {
+  const telemetryCutoff = nowSec - 90 * 86_400;
   await db.batch([
     db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(nowSec),
     db.prepare("DELETE FROM rate_limits WHERE expires_at <= ?").bind(nowSec),
+    db.prepare("DELETE FROM ai_response_cache WHERE expires_at <= ?").bind(nowSec),
+    db.prepare("DELETE FROM telemetry_events WHERE created_at <= ?").bind(telemetryCutoff),
   ]);
 }
 
-export async function handleCreateSession(env: WorkerEnv): Promise<Response> {
+export async function handleCreateSession(
+  env: WorkerEnv,
+  request?: Request,
+  ctx?: ExecutionContext,
+): Promise<Response> {
   const ttlSec = Math.max(
     60,
     Math.min(1800, Number.parseInt(env.SESSION_TTL_SECONDS ?? "900", 10) || 900),
@@ -54,6 +53,15 @@ export async function handleCreateSession(env: WorkerEnv): Promise<Response> {
   )
     .bind(sessionId, writeTokenHash, nowSec, expiresAtSec)
     .run();
+
+  const geo = request ? extractCfGeo(request) : { country: null, colo: null };
+  const logPromise = recordTelemetryEvent(env.DB, {
+    eventType: "script_session_created",
+    country: geo.country,
+    colo: geo.colo,
+  });
+  if (ctx) ctx.waitUntil(logPromise);
+  else void logPromise;
 
   const response: SessionCreateResponse = {
     sessionId,

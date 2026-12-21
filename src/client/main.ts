@@ -4,15 +4,23 @@ import {
   type AiAnalyzeResponse,
   type AiMode,
   type AnalysisResult,
+  type BrowserFamily,
   type DiagnosticCheck,
+  type FeedbackCategory,
+  type FeedbackResponse,
   type HealthResponse,
+  type OsFamily,
   type PluginCheckId,
   type ProtocolProfile,
   type ScanReport,
   type SessionCreateResponse,
   type SessionGetResponse,
+  type TelemetryCheckSample,
+  type TelemetryEventRequest,
+  type UdpProbeState,
 } from "../shared/types";
 import { validateCustomFqdn } from "../shared/fqdn";
+import { buildAiScanSnapshot } from "./analysis/ai-snapshot";
 import { analyzeScanReport } from "./analysis/engine";
 import {
   buildChecksCsv,
@@ -24,7 +32,7 @@ import {
   parseImportedScanJson,
 } from "./analysis/merge";
 import { sanitizeReportForExport } from "./analysis/redact";
-import { DOC_LINKS } from "./config";
+import { DOC_LINKS, PAYPAL_TIP_URL, REPO_URL } from "./config";
 import { runBrowserEndpointProbes } from "./probes/endpoints";
 import {
   buildEdgeChecks,
@@ -41,7 +49,14 @@ import {
   renderCompanionCard,
   type CompanionUiState,
 } from "./ui/companion-panel";
+import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
 import { renderVerdictAndSchematic } from "./ui/path-map";
+import { mountStatsPage } from "./ui/stats-page";
+import {
+  parseTipAmountOption,
+  renderTipJarCard,
+  type TipAmountOption,
+} from "./ui/tip-jar";
 import { createWalkthroughController, shouldAutoStartWalkthrough } from "./ui/walkthrough";
 
 interface AppState {
@@ -60,6 +75,8 @@ interface AppState {
   turnstileSiteKey: string;
   companion: CompanionUiState;
   ai: AiUiState;
+  feedback: FeedbackUiState;
+  tipAmount: TipAmountOption;
   toast: string | null;
 }
 
@@ -100,11 +117,96 @@ const state: AppState = {
     lastResponse: null,
     budgetRemainingPct: null,
   },
+  feedback: {
+    open: false,
+    category: "bug",
+    title: "",
+    description: "",
+    contact: "",
+    attachDiagnostics: true,
+    showPreview: false,
+    submitting: false,
+    error: null,
+    createdIssue: null,
+    fallbackUrl: null,
+  },
+  tipAmount: 5,
   toast: null,
 };
 
 let pollTimer: number | null = null;
 let toastTimer: number | null = null;
+let clientErrorsSent = 0;
+const turnstileWidgets = new Map<string, string>();
+const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
+
+function detectClientFamilies(): { osFamily: OsFamily; browserFamily: BrowserFamily } {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const osFamily: OsFamily = /Windows/i.test(ua)
+    ? "windows"
+    : /iPhone|iPad|iPod/i.test(ua)
+      ? "ios"
+      : /Android/i.test(ua)
+        ? "android"
+        : /Mac OS X|Macintosh/i.test(ua)
+          ? "macos"
+          : /Linux/i.test(ua)
+            ? "linux"
+            : "other";
+
+  const browserFamily: BrowserFamily = /Edg\//i.test(ua)
+    ? "edge"
+    : /Firefox\//i.test(ua)
+      ? "firefox"
+      : /Chrome\//i.test(ua) && !/Edg\//i.test(ua)
+        ? "chrome"
+        : /Safari\//i.test(ua) && !/Chrome\//i.test(ua)
+          ? "safari"
+          : "other";
+
+  return { osFamily, browserFamily };
+}
+
+function toScoreBucket(score: number): TelemetryEventRequest["scoreBucket"] {
+  if (score >= 90) return "90-100";
+  if (score >= 80) return "80-89";
+  if (score >= 60) return "60-79";
+  if (score >= 40) return "40-59";
+  return "0-39";
+}
+
+function toUdpState(check: DiagnosticCheck | undefined): UdpProbeState {
+  if (!check) return "untested";
+  if (check.status === "pass") return "pass";
+  if (check.status === "warn") return "warn";
+  if (check.status === "fail") return "fail";
+  return "untested";
+}
+
+function toTelemetryChecks(checks: DiagnosticCheck[]): TelemetryCheckSample[] {
+  return checks
+    .filter((c) => c.category !== "citrix_custom" && CHECK_ID_SAFE_RE.test(c.id))
+    .slice(0, 40)
+    .map((c) => ({
+      id: c.id,
+      status: c.status,
+      tlsInspected: c.tlsInspection === "inspected",
+      latencyMs: c.latencyMs,
+    }));
+}
+
+function sendTelemetry(payload: TelemetryEventRequest) {
+  try {
+    void fetch("/api/telemetry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // Telemetry is strictly best-effort
+  }
+}
 
 function getSafeStorage(): Storage | null {
   try {
@@ -177,6 +279,7 @@ async function runBrowserCheck() {
   state.ai.lastResponse = null;
   render();
 
+  const startedPerf = performance.now();
   const startedAt = new Date().toISOString();
   const browserCapCheck = runBrowserCapabilityCheck();
 
@@ -231,6 +334,25 @@ async function runBrowserCheck() {
 
   state.isRunning = false;
   render();
+
+  if (state.report && state.analysis) {
+    const { osFamily, browserFamily } = detectClientFamilies();
+    sendTelemetry({
+      eventType: "scan_complete",
+      profile: state.profile,
+      verdict: state.analysis.overallVerdict,
+      scoreBucket: toScoreBucket(state.analysis.overallScore),
+      osFamily,
+      browserFamily,
+      tlsInspected: state.analysis.tlsInspectionDetected,
+      usedScript:
+        state.report.context.sources.includes("local_script") ||
+        state.report.context.sources.includes("host_script"),
+      usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+      durationMs: Math.round(performance.now() - startedPerf),
+      checks: toTelemetryChecks(allChecks),
+    });
+  }
 
   // Ensure a fresh session token is ready and listening if the user runs the local script next
   void ensureCompanionSession({ startPolling: true });
@@ -298,6 +420,27 @@ function startSessionPolling(sessionId: string) {
         state.companion.session = null;
         render();
         showToast("Deep local script results merged live!");
+
+        const { osFamily, browserFamily } = detectClientFamilies();
+        const w365Udp = incoming.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP");
+        const citrixEdt =
+          incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" && c.status === "pass") ??
+          incoming.checks.find((c) => c.id === "L-CTX-EDT-SC-UDP443" && c.status === "pass") ??
+          incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443");
+        sendTelemetry({
+          eventType: "script_merged",
+          profile: state.profile,
+          verdict: state.analysis?.overallVerdict,
+          scoreBucket: state.analysis ? toScoreBucket(state.analysis.overallScore) : undefined,
+          osFamily,
+          browserFamily,
+          tlsInspected: incoming.checks.some((c) => c.tlsInspection === "inspected"),
+          udpW365State: toUdpState(w365Udp),
+          udpCitrixState: toUdpState(citrixEdt),
+          usedScript: true,
+          usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+          checks: toTelemetryChecks(incoming.checks),
+        });
       }
     } catch {
       // Retry quietly on transient network hiccup
@@ -328,7 +471,10 @@ async function loadStaticScriptSource() {
   render();
 }
 
-async function obtainTurnstileToken(): Promise<string> {
+async function obtainTurnstileToken(
+  containerId: string,
+  action: "ai_analyze" | "feedback_submit",
+): Promise<string> {
   // Support Cloudflare official Invisible Turnstile when script loads, with clean dummy fallback on localhost
   const isLocal =
     window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
@@ -336,32 +482,51 @@ async function obtainTurnstileToken(): Promise<string> {
     turnstile?: {
       render: (
         el: HTMLElement,
-        opts: { sitekey: string; size?: string; callback: (t: string) => void; "error-callback": () => void },
+        opts: {
+          sitekey: string;
+          action?: string;
+          size?: string;
+          callback: (t: string) => void;
+          "error-callback": () => void;
+        },
       ) => string;
       reset?: (id: string) => void;
+      remove?: (id: string) => void;
     };
   };
 
   if (!win.turnstile) {
     await new Promise<void>((resolve) => {
-      const script = document.createElement("script");
-      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-      script.async = true;
-      script.onload = () => resolve();
-      script.onerror = () => resolve();
-      document.head.appendChild(script);
+      const existingScript = document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
+      if (!existingScript) {
+        const script = document.createElement("script");
+        script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => resolve();
+        document.head.appendChild(script);
+      }
       window.setTimeout(resolve, 2500);
     });
   }
 
-  const container = document.getElementById("turnstile-container");
+  const container = document.getElementById(containerId);
   if (win.turnstile && container) {
+    const prevWidgetId = turnstileWidgets.get(containerId);
+    if (prevWidgetId && win.turnstile.remove) {
+      try {
+        win.turnstile.remove(prevWidgetId);
+      } catch {
+        // Ignore stale widget removal errors
+      }
+    }
     container.innerHTML = "";
     return new Promise((resolve) => {
       const timeout = window.setTimeout(() => resolve(isLocal ? "XXXX.DUMMY.TOKEN.XXXX" : ""), 5000);
       try {
-        win.turnstile!.render(container, {
+        const widgetId = win.turnstile!.render(container, {
           sitekey: state.turnstileSiteKey,
+          action,
           callback: (tok: string) => {
             window.clearTimeout(timeout);
             resolve(tok);
@@ -371,6 +536,7 @@ async function obtainTurnstileToken(): Promise<string> {
             resolve(isLocal ? "XXXX.DUMMY.TOKEN.XXXX" : "");
           },
         });
+        turnstileWidgets.set(containerId, widgetId);
       } catch {
         window.clearTimeout(timeout);
         resolve(isLocal ? "XXXX.DUMMY.TOKEN.XXXX" : "");
@@ -391,8 +557,13 @@ async function runWorkersAi() {
   state.ai.loading = true;
   render();
 
-  const summary = buildItMarkdownSummary(state.report, state.analysis, state.ai.redactAiAndShare);
-  const turnstileToken = await obtainTurnstileToken();
+  const snapshot = buildAiScanSnapshot(state.report, state.analysis, state.ai.redactAiAndShare);
+  const fallbackSummary = buildItMarkdownSummary(
+    state.report,
+    state.analysis,
+    state.ai.redactAiAndShare,
+  );
+  const turnstileToken = await obtainTurnstileToken("turnstile-container", "ai_analyze");
 
   try {
     const res = await fetch("/api/analyze", {
@@ -400,8 +571,8 @@ async function runWorkersAi() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         mode: state.ai.tab,
-        scanSummary: summary.slice(0, 7800),
-        question: state.ai.tab === "qa" ? state.ai.question.trim() : undefined,
+        snapshot,
+        question: state.ai.tab === "qa" ? state.ai.question.trim().slice(0, 220) : undefined,
         turnstileToken,
       }),
     });
@@ -415,7 +586,7 @@ async function runWorkersAi() {
       ok: false,
       reason: "ai_unavailable",
       message: "Could not reach /api/analyze.",
-      fallbackPrompt: summary,
+      fallbackPrompt: fallbackSummary,
     };
   } finally {
     state.ai.loading = false;
@@ -588,9 +759,17 @@ function render() {
         </div>
         <nav class="topbar-nav" aria-label="Primary links">
           <button type="button" class="link-btn" id="btn-open-tour">Guide</button>
+          <button type="button" class="link-btn" id="btn-open-feedback">Report Issue</button>
           <button type="button" class="link-btn" id="btn-open-privacy">Privacy</button>
-          <a href="https://github.com/tylermiranda" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://www.linkedin.com/in/tyler-miranda-pro/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
+          <a href="${PAYPAL_TIP_URL}" target="_blank" rel="noopener noreferrer" class="topbar-tip-link" title="Support W365 Connection Analyzer via PayPal">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 8h1a4 4 0 1 1 0 8h-1"/>
+              <path d="M3 8h14v9a4 4 0 0 1-4 4H7a4 4 0 0 1-4-4Z"/>
+            </svg>
+            <span>Tip Jar</span>
+          </a>
           <button type="button" class="theme-toggle" id="btn-toggle-theme" aria-label="Toggle dark mode" title="Toggle Dark / Light theme">
             ${
               state.theme === "dark"
@@ -710,6 +889,7 @@ function render() {
         <aside class="sticky-rail" aria-label="Companion script and assistant">
           ${renderCompanionCard(state.companion, state.profile, state.workspaceFqdn, state.netscalerFqdn)}
           ${renderAiAndExportCard(state.ai, state.report, state.analysis)}
+          ${renderTipJarCard(state.tipAmount)}
         </aside>
       </div>
     </main>
@@ -721,6 +901,8 @@ function render() {
           &middot; Inspired by <a href="https://github.com/PaulCollinge/W365ConnectivityTool" target="_blank" rel="noopener noreferrer">Paul Collinge's W365ConnectivityTool</a> (MIT)
         </div>
         <div class="footer-links">
+          <a href="${PAYPAL_TIP_URL}" target="_blank" rel="noopener noreferrer">Tip Jar (PayPal)</a>
+          <button type="button" id="btn-footer-feedback" style="background:none;border:none;color:inherit;cursor:pointer;font-size:inherit;">Report Issue / Suggest Feature</button>
           <button type="button" id="btn-footer-privacy" style="background:none;border:none;color:inherit;cursor:pointer;font-size:inherit;">Privacy Policy</button>
           <a href="${DOC_LINKS.turnstilePrivacy}" target="_blank" rel="noopener noreferrer">Cloudflare Turnstile Notice</a>
         </div>
@@ -735,11 +917,15 @@ function render() {
         <li><strong>Strict script privacy:</strong> The static SHA-256 companion scripts never read your OS username or Wi-Fi SSID.</li>
         <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes and deletes it immediately after your browser merges it.</li>
         <li><strong>Workers AI &amp; Turnstile:</strong> Optional AI analysis uses zero-data-retention Cloudflare Workers AI with IP and hostname redaction enabled by default, protected by invisible Cloudflare Turnstile subject to the <a href="${DOC_LINKS.turnstilePrivacy}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Cloudflare Turnstile Privacy Addendum</a>.</li>
+        <li><strong>Anonymous aggregate statistics:</strong> To spot failing endpoints, reliability trends, and abuse attempts, the app logs strictly anonymous counts (verdict, OS/browser family, country/PoP, check pass/fail/latency totals, AI guardrail block counts, and sanitized error codes). Raw IP addresses, hostnames, usernames, Wi-Fi SSIDs, and custom FQDNs are never recorded.</li>
+        <li><strong>Issue reporting:</strong> Submitting the Report Issue / Suggest Feature form posts directly to this project's public GitHub repository; attaching a redacted diagnostic summary is optional and previewed before submit.</li>
       </ul>
       <div style="text-align:right;">
         <button type="button" class="btn btn-primary btn-sm" id="btn-close-privacy">Close</button>
       </div>
     </dialog>
+
+    <dialog id="feedback-dialog" class="privacy-dialog feedback-dialog"></dialog>
 
     ${state.toast ? `<div class="toast" role="status">${escapeHtml(state.toast)}</div>` : ""}
   `;
@@ -944,6 +1130,8 @@ function wireEvents() {
 
   document.getElementById("ai-question-input")?.addEventListener("input", (e) => {
     state.ai.question = (e.target as HTMLInputElement).value;
+    const countEl = document.getElementById("ai-question-count");
+    if (countEl) countEl.textContent = `${state.ai.question.length}/220`;
   });
 
   document.getElementById("btn-run-ai")?.addEventListener("click", () => {
@@ -964,10 +1152,10 @@ function wireEvents() {
 
   document.getElementById("btn-copy-it")?.addEventListener("click", async () => {
     if (!state.report || !state.analysis) return;
-    // IT Summary defaults to full context unless user explicitly wants redacted copy?
-    // Respect user's toggle if they turned it on after inspecting, or use clear non-redacted default when requested.
+    // Respect full context unless user explicitly chose redacted link/JSON
     const md = buildItMarkdownSummary(state.report, state.analysis, false);
     await navigator.clipboard.writeText(md);
+    sendTelemetry({ eventType: "export_action", outcome: "copy_it" });
     showToast("Copied IT diagnostic summary (Markdown).");
   });
 
@@ -976,6 +1164,7 @@ function wireEvents() {
     const encoded = await encodeZResults(state.report, state.ai.redactAiAndShare);
     const shareUrl = `${window.location.origin}${window.location.pathname}#zresults=${encoded}`;
     await navigator.clipboard.writeText(shareUrl);
+    sendTelemetry({ eventType: "export_action", outcome: "share_link" });
     showToast(
       state.ai.redactAiAndShare
         ? "Copied redacted share link (#zresults=)."
@@ -987,15 +1176,24 @@ function wireEvents() {
     if (!state.report) return;
     const safe = sanitizeReportForExport(state.report, state.ai.redactAiAndShare);
     downloadFile("w365check-results.json", JSON.stringify(safe, null, 2), "application/json");
+    sendTelemetry({ eventType: "export_action", outcome: "download_json" });
   });
 
   document.getElementById("btn-download-csv")?.addEventListener("click", () => {
     if (!state.report) return;
     downloadFile("w365check-results.csv", buildChecksCsv(state.report, state.ai.redactAiAndShare), "text/csv");
+    sendTelemetry({ eventType: "export_action", outcome: "download_csv" });
   });
 
   document.getElementById("btn-open-tour")?.addEventListener("click", () => {
     walkthrough.start(0);
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-tip-amount]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.tipAmount = parseTipAmountOption(btn.dataset.tipAmount);
+      render();
+    });
   });
 
   // Privacy modal
@@ -1007,10 +1205,194 @@ function wireEvents() {
   document.getElementById("btn-close-privacy")?.addEventListener("click", () => {
     (document.getElementById("privacy-dialog") as HTMLDialogElement | null)?.close();
   });
+
+  // Feedback modal
+  const openFeedback = () => {
+    state.feedback.open = true;
+    state.feedback.error = null;
+    state.feedback.fallbackUrl = null;
+    state.feedback.createdIssue = null;
+    state.feedback.attachDiagnostics =
+      state.feedback.category === "bug" && Boolean(state.report && state.analysis);
+    syncFeedbackDialog(true);
+  };
+  document.getElementById("btn-open-feedback")?.addEventListener("click", openFeedback);
+  document.getElementById("btn-footer-feedback")?.addEventListener("click", openFeedback);
+
+  if (state.feedback.open) {
+    syncFeedbackDialog(false);
+  }
+}
+
+function getRedactedFeedbackSummary(): string {
+  if (!state.report || !state.analysis) return "";
+  return buildItMarkdownSummary(state.report, state.analysis, true).slice(0, 5800);
+}
+
+function closeFeedbackDialog() {
+  state.feedback.open = false;
+  const dlg = document.getElementById("feedback-dialog") as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+}
+
+function syncFeedbackDialog(ensureOpen: boolean) {
+  const dlg = document.getElementById("feedback-dialog") as HTMLDialogElement | null;
+  if (!dlg) return;
+
+  const hasScan = Boolean(state.report && state.analysis);
+  const preview = hasScan ? getRedactedFeedbackSummary() : "";
+  dlg.innerHTML = renderFeedbackDialogInner(state.feedback, hasScan, preview);
+
+  if (ensureOpen && !dlg.open) {
+    dlg.showModal();
+  }
+
+  dlg.oncancel = (e) => {
+    e.preventDefault();
+    closeFeedbackDialog();
+  };
+
+  document.getElementById("btn-close-feedback")?.addEventListener("click", closeFeedbackDialog);
+  document.getElementById("btn-cancel-feedback")?.addEventListener("click", closeFeedbackDialog);
+  document.getElementById("btn-feedback-done")?.addEventListener("click", closeFeedbackDialog);
+
+  dlg.querySelectorAll<HTMLButtonElement>("[data-feedback-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cat = btn.dataset.feedbackCat as FeedbackCategory;
+      state.feedback.category = cat;
+      state.feedback.attachDiagnostics = cat === "bug" && hasScan;
+      state.feedback.error = null;
+      syncFeedbackDialog(false);
+    });
+  });
+
+  document.getElementById("fb-title")?.addEventListener("input", (e) => {
+    state.feedback.title = (e.target as HTMLInputElement).value;
+    const hint = (e.target as HTMLInputElement).nextElementSibling;
+    if (hint) hint.textContent = `${state.feedback.title.length}/120 characters (min 6)`;
+  });
+
+  document.getElementById("fb-description")?.addEventListener("input", (e) => {
+    state.feedback.description = (e.target as HTMLTextAreaElement).value;
+    const hint = (e.target as HTMLTextAreaElement).nextElementSibling;
+    if (hint) hint.textContent = `${state.feedback.description.length}/2500 characters (min 15)`;
+  });
+
+  document.getElementById("fb-contact")?.addEventListener("input", (e) => {
+    state.feedback.contact = (e.target as HTMLInputElement).value;
+  });
+
+  document.getElementById("fb-attach")?.addEventListener("change", (e) => {
+    state.feedback.attachDiagnostics = (e.target as HTMLInputElement).checked;
+    syncFeedbackDialog(false);
+  });
+
+  document.getElementById("fb-preview-details")?.addEventListener("toggle", (e) => {
+    state.feedback.showPreview = (e.target as HTMLDetailsElement).open;
+  });
+
+  document.getElementById("feedback-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const title = state.feedback.title.trim();
+    const description = state.feedback.description.trim();
+    const honeypot = (document.getElementById("fb-website") as HTMLInputElement | null)?.value ?? "";
+
+    if (title.length < 6) {
+      state.feedback.error = "Please enter a title of at least 6 characters.";
+      syncFeedbackDialog(false);
+      return;
+    }
+    if (description.length < 15) {
+      state.feedback.error = "Please enter details of at least 15 characters.";
+      syncFeedbackDialog(false);
+      return;
+    }
+
+    state.feedback.submitting = true;
+    state.feedback.error = null;
+    state.feedback.fallbackUrl = null;
+    syncFeedbackDialog(false);
+
+    const turnstileToken = await obtainTurnstileToken(
+      "feedback-turnstile-container",
+      "feedback_submit",
+    );
+    const { osFamily, browserFamily } = detectClientFamilies();
+
+    try {
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          category: state.feedback.category,
+          title,
+          description,
+          contact: state.feedback.contact.trim() || undefined,
+          attachDiagnostics: hasScan && state.feedback.attachDiagnostics,
+          attachedSummary:
+            hasScan && state.feedback.attachDiagnostics ? getRedactedFeedbackSummary() : undefined,
+          clientMeta: {
+            osFamily,
+            browserFamily,
+            profile: state.profile,
+            verdict: state.analysis?.overallVerdict,
+            overallScore: state.analysis?.overallScore,
+          },
+          website: honeypot,
+          turnstileToken,
+        }),
+      });
+      const data = (await res.json()) as FeedbackResponse;
+      if (data.ok && data.issueUrl) {
+        state.feedback.createdIssue = {
+          number: data.issueNumber ?? 0,
+          url: data.issueUrl,
+          duplicate: data.duplicate,
+        };
+        state.feedback.title = "";
+        state.feedback.description = "";
+        showToast(`Created GitHub issue #${data.issueNumber ?? ""}`);
+      } else {
+        state.feedback.error = data.message ?? "Could not submit report right now.";
+        state.feedback.fallbackUrl = data.fallbackUrl ?? null;
+      }
+    } catch {
+      state.feedback.error = "Could not reach /api/feedback.";
+      state.feedback.fallbackUrl = `${REPO_URL}/issues/new`;
+    } finally {
+      state.feedback.submitting = false;
+      syncFeedbackDialog(false);
+    }
+  });
+}
+
+function registerErrorTelemetry() {
+  window.addEventListener("error", (ev) => {
+    if (clientErrorsSent >= 3) return;
+    clientErrorsSent += 1;
+    const rawName = ev.error?.name ? String(ev.error.name) : "error";
+    const code = `js_${rawName.toLowerCase().replace(/[^a-z0-9]+/g, "_").slice(0, 32)}`;
+    sendTelemetry({ eventType: "client_error", errorCode: code });
+  });
+  window.addEventListener("unhandledrejection", () => {
+    if (clientErrorsSent >= 3) return;
+    clientErrorsSent += 1;
+    sendTelemetry({ eventType: "client_error", errorCode: "unhandled_rejection" });
+  });
 }
 
 async function bootstrap() {
   applyTheme();
+  registerErrorTelemetry();
+
+  if (window.location.pathname === "/stats") {
+    mountStatsPage(state.theme, (nextTheme) => {
+      state.theme = nextTheme;
+      applyTheme();
+    });
+    return;
+  }
+
   render();
 
   if (shouldAutoStartWalkthrough(window.location.hash, getSafeStorage())) {

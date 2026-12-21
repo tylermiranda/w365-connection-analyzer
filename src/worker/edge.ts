@@ -1,17 +1,83 @@
 import type { EdgeInfo, HealthResponse } from "../shared/types";
 import { SCRIPT_HASHES } from "../shared/script-hashes.generated";
 
+export const CLOUDFLARE_DUMMY_SECRET = "1x0000000000000000000000000000000AA";
+
 export interface WorkerEnv {
   ASSETS: Fetcher;
   DB: D1Database;
   AI: Ai;
   AI_DAILY_NEURON_CAP?: string;
+  AI_HOURLY_NEURON_CAP?: string;
   AI_RATE_LIMIT_PER_HOUR?: string;
+  AI_RATE_LIMIT_PER_DAY?: string;
+  AI_COOLDOWN_SECONDS?: string;
   SESSION_TTL_SECONDS?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   IP_HASH_SALT?: string;
   APP_ORIGIN?: string;
+  GITHUB_REPO?: string;
+  GITHUB_ISSUES_TOKEN?: string;
+  STATS_ADMIN_TOKEN?: string;
+  OPENBOT_WEBHOOK_URL?: string;
+  OPENBOT_WEBHOOK_SECRET?: string;
+}
+
+export function timingSafeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function isLocalhostOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
+export function isAllowedOrigin(request: Request, env: WorkerEnv): boolean {
+  let candidate: string | null = request.headers.get("Origin");
+  if (!candidate) {
+    const referer = request.headers.get("Referer");
+    if (referer) {
+      try {
+        candidate = new URL(referer).origin;
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (!candidate) return false;
+
+  let normalized: string;
+  try {
+    normalized = new URL(candidate).origin;
+  } catch {
+    return false;
+  }
+
+  if (env.APP_ORIGIN) {
+    try {
+      const allowed = new URL(env.APP_ORIGIN).origin;
+      if (normalized === allowed) return true;
+      if (isLocalhostOrigin(allowed) && isLocalhostOrigin(normalized)) return true;
+    } catch {
+      // Ignore malformed APP_ORIGIN
+    }
+  }
+
+  if (env.TURNSTILE_SECRET_KEY === CLOUDFLARE_DUMMY_SECRET && isLocalhostOrigin(normalized)) {
+    return true;
+  }
+
+  return false;
 }
 
 export function jsonResponse(

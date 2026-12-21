@@ -1,5 +1,9 @@
 import type { PluginCheckId } from "../shared/types";
 
+export const REPO_URL = "https://github.com/tylermiranda/w365-connection-analyzer";
+export const PAYPAL_TIP_URL = "https://paypal.me/tylermiranda1";
+export const PAYPAL_TIP_HANDLE = "paypal.me/tylermiranda1";
+
 export interface EndpointSpec {
   id: string;
   name: string;
