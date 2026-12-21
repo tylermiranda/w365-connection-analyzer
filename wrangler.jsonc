@@ -12,11 +12,17 @@
   "ai": {
     "binding": "AI"
   },
+  "routes": [
+    {
+      "pattern": "w365check.tylermiranda.com",
+      "custom_domain": true
+    }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
       "database_name": "w365check_db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "6ae50af1-b988-4683-aaa9-4fdf3e7c7937",
       "migrations_dir": "migrations"
     }
   ],
@@ -24,7 +30,7 @@
     "AI_DAILY_NEURON_CAP": "8000",
     "AI_RATE_LIMIT_PER_HOUR": "20",
     "SESSION_TTL_SECONDS": "900",
-    "TURNSTILE_SITE_KEY": "1x00000000000000000000BB",
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAG6rrktQOQ9mAmBb",
     "APP_ORIGIN": "https://w365check.tylermiranda.com"
   }
 }
