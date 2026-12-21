@@ -11,6 +11,7 @@ import {
 } from "../src/client/analysis/merge";
 import { sanitizeReportForExport } from "../src/client/analysis/redact";
 import { detectLatencySpikes } from "../src/client/probes/network";
+import { buildHomeOneLiner, renderCompanionCard } from "../src/client/ui/companion-panel";
 import { validateCustomFqdn } from "../src/shared/fqdn";
 import type { ScanReport } from "../src/shared/types";
 
@@ -268,5 +269,43 @@ describe("Privacy Redaction, Importer, Merge, Diff & #zresults= Codec", () => {
     const md = buildItMarkdownSummary(base, analyzeScanReport(base), true);
     expect(md).toContain("203.0.113.0/24");
     expect(buildChecksCsv(base, true)).toContain("B-W365-RDWEB");
+  });
+});
+
+describe("Companion Script Panel UX", () => {
+  it("builds session-wired one-liners as the primary option and keeps manual download secondary", () => {
+    const session = {
+      sessionId: "abc123def4567890abcd1234",
+      writeToken: "tok9876543210fedcba9876543210fedcba12345",
+      expiresAt: "2026-12-21T15:30:00Z",
+    };
+
+    const winOneLiner = buildHomeOneLiner("windows", session, "citrix", "ws.corp.com", "gw.corp.com");
+    expect(winOneLiner).toContain("irm https://w365check.tylermiranda.com/scripts/w365check.ps1");
+    expect(winOneLiner).toContain("-Profile Citrix");
+    expect(winOneLiner).toContain(`-Session ${session.sessionId} -Token ${session.writeToken}`);
+    expect(winOneLiner).toContain("-WorkspaceFqdn ws.corp.com -NetScalerFqdn gw.corp.com");
+
+    const macOneLiner = buildHomeOneLiner("macos", session, "all");
+    expect(macOneLiner).toContain("curl -fsSL https://w365check.tylermiranda.com/scripts/w365check.sh");
+    expect(macOneLiner).toContain(`--session ${session.sessionId} --token ${session.writeToken}`);
+
+    const html = renderCompanionCard(
+      {
+        osTab: "windows",
+        session,
+        polling: false,
+        mergedNotice: null,
+        showSource: false,
+        sourceCode: null,
+        showOneLiner: false,
+      },
+      "all",
+      "",
+      "",
+    );
+    expect(html).toContain(`id="companion-cmd-text">${winOneLiner.replace("-Profile Citrix", "-Profile All").replace(" -WorkspaceFqdn ws.corp.com -NetScalerFqdn gw.corp.com", "")}</code>`);
+    expect(html).toContain("Download &amp; verify first (managed / corporate PCs)");
+    expect(html).toContain(`id="companion-manual-cmd-text"`);
   });
 });

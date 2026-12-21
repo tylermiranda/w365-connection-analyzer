@@ -34,6 +34,7 @@ import { runWebRtcStunProbe } from "./probes/webrtc";
 import { renderAiAndExportCard, type AiUiState } from "./ui/ai-panel";
 import {
   buildCompanionCommand,
+  buildHomeOneLiner,
   renderCompanionCard,
   type CompanionUiState,
 } from "./ui/companion-panel";
@@ -207,21 +208,50 @@ async function runBrowserCheck() {
 
   state.isRunning = false;
   render();
+
+  // Ensure a fresh session token is ready and listening if the user runs the local script next
+  void ensureCompanionSession({ startPolling: true });
 }
 
-async function mintCompanionSession() {
+async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: boolean }) {
+  const silent = opts?.silent ?? false;
+  const shouldPoll = opts?.startPolling ?? true;
   try {
     const res = await fetch("/api/sessions", { method: "POST" });
     if (!res.ok) throw new Error("Could not create ephemeral session.");
     const session = (await res.json()) as SessionCreateResponse;
     state.companion.session = session;
-    state.companion.polling = true;
+    state.companion.polling = shouldPoll;
     state.companion.mergedNotice = null;
     render();
-    startSessionPolling(session.sessionId);
-    showToast("15-minute auto-upload token ready. Copy and run the script.");
+    if (shouldPoll) {
+      startSessionPolling(session.sessionId);
+    }
+    if (!silent) {
+      showToast("15-minute auto-upload token ready. Copy and run the script.");
+    }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : "Failed to initialize auto-upload session.");
+    if (!silent) {
+      showToast(err instanceof Error ? err.message : "Failed to initialize auto-upload session.");
+    }
+  }
+}
+
+async function ensureCompanionSession(opts?: { startPolling?: boolean }) {
+  const shouldPoll = opts?.startPolling ?? true;
+  const existing = state.companion.session;
+  const isFresh =
+    existing && Number.isFinite(Date.parse(existing.expiresAt)) && Date.parse(existing.expiresAt) > Date.now() + 15_000;
+
+  if (!isFresh) {
+    await mintCompanionSession({ silent: true, startPolling: shouldPoll });
+    return;
+  }
+
+  if (shouldPoll && !state.companion.polling) {
+    state.companion.polling = true;
+    render();
+    startSessionPolling(existing.sessionId);
   }
 }
 
@@ -811,6 +841,21 @@ function wireEvents() {
   });
 
   document.getElementById("btn-copy-cmd")?.addEventListener("click", async () => {
+    await ensureCompanionSession({ startPolling: true });
+    const cmd = buildHomeOneLiner(
+      state.companion.osTab,
+      state.companion.session,
+      state.profile,
+      state.workspaceFqdn,
+      state.netscalerFqdn,
+    );
+    await navigator.clipboard.writeText(cmd);
+    const shell = state.companion.osTab === "windows" ? "PowerShell" : "Terminal";
+    showToast(`Copied one-liner. Paste into ${shell} to run and upload live.`);
+  });
+
+  document.getElementById("btn-copy-manual-cmd")?.addEventListener("click", async () => {
+    await ensureCompanionSession({ startPolling: true });
     const cmd = buildCompanionCommand(
       state.companion.osTab,
       state.companion.session,
@@ -819,8 +864,14 @@ function wireEvents() {
       state.netscalerFqdn,
     );
     await navigator.clipboard.writeText(cmd);
-    showToast("Copied command to clipboard.");
+    showToast("Copied manual command to clipboard.");
   });
+
+  const handleManualTextCopy = () => {
+    void ensureCompanionSession({ startPolling: true });
+  };
+  document.getElementById("companion-cmd-text")?.addEventListener("copy", handleManualTextCopy);
+  document.getElementById("companion-manual-cmd-text")?.addEventListener("copy", handleManualTextCopy);
 
   document.getElementById("btn-toggle-source")?.addEventListener("click", () => {
     state.companion.showSource = !state.companion.showSource;
@@ -935,6 +986,9 @@ async function bootstrap() {
     } catch {
       showToast("Could not decode shared report link.");
     }
+  } else {
+    // Pre-mint an ephemeral 15-min token so the default one-liner is immediately copy-ready
+    void mintCompanionSession({ silent: true, startPolling: false });
   }
 }
 
