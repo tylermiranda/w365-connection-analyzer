@@ -207,6 +207,7 @@ let deepScanCopiedTimer: number | null = null;
 let mergeHighlightTimer: number | null = null;
 let lastUploadedReportFallback: ScanReport | null = null;
 let lastUploadedRawJson: string | null = null;
+let snapshotHydrationPromise: Promise<void> | null = null;
 let lastLocalOsTab: "windows" | "macos" =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows";
 let clientErrorsSent = 0;
@@ -582,6 +583,39 @@ async function runBrowserCheck() {
   }
 }
 
+async function syncClientSnapshotToSession() {
+  const session = state.companion.session;
+  const report = state.report;
+  if (!session || !report) return;
+  const clientChecks = report.checks.filter((c) => !c.hostOnly && c.origin !== "host_script");
+  if (clientChecks.length === 0 && !report.localClient && !report.edge && !report.speed) return;
+  try {
+    const safe = sanitizeReportForExport(
+      {
+        ...report,
+        hostClient: null,
+        checks: clientChecks,
+        context: {
+          ...report.context,
+          sources: report.context.sources.filter((s) => s !== "host_script"),
+        },
+      },
+      false,
+    );
+    await fetch(`/api/sessions/${session.sessionId}?slot=snapshot`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Write-Token": session.writeToken,
+      },
+      body: JSON.stringify(safe),
+      keepalive: true,
+    });
+  } catch {
+    // Snapshot caching is strictly best-effort
+  }
+}
+
 async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: boolean }) {
   const silent = opts?.silent ?? false;
   const shouldPoll = opts?.startPolling ?? true;
@@ -602,6 +636,9 @@ async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: bo
     }
     if (shouldPoll) {
       startSessionPolling(session.sessionId);
+    }
+    if (state.report) {
+      void syncClientSnapshotToSession();
     }
     if (!silent) {
       showToast("15-minute auto-upload token ready. Copy and run the script.");
@@ -631,6 +668,9 @@ async function ensureCompanionSession(opts?: { startPolling?: boolean }) {
       syncDeepScanDialog(false);
     }
     startSessionPolling(existing.sessionId);
+  }
+  if (state.report) {
+    void syncClientSnapshotToSession();
   }
 }
 
@@ -663,6 +703,10 @@ function startSessionPolling(sessionId: string) {
           state.companion.clientMerged = true;
           state.companion.clientCheckCount = incoming.checks.length;
           state.companion.mergedNotice = `Merged ${incoming.checks.length} local checks (${passCount} passed).`;
+          if (!hasHostPayload && !state.companion.hostMerged) {
+            // Cache combined Browser + Client Device snapshot in the ephemeral 15m session so VDA local-view fallback has full context
+            void syncClientSnapshotToSession();
+          }
           if (state.deepScanPrompt.open && !hasHostPayload && !state.companion.hostMerged) {
             // Keep modal open and seamlessly advance to Cloud PC / VDA Host Check with the same token
             state.deepScanPrompt.step = "host";
@@ -1336,7 +1380,7 @@ function render() {
         <li><strong>Direct device probes:</strong> Endpoint checks run from your browser or local companion script, never proxied from our server.</li>
         <li><strong>PoP discovery &amp; 3D globe:</strong> Your approximate city-level location comes from Cloudflare Edge (<code class="mono">/api/edge</code>, rounded to ~1 km) solely to render the client-side 3D globe with zero external map tile servers. In browser-only mode, Citrix &amp; RDWeb CNAME PoPs are resolved via public DNS-over-HTTPS (<code class="mono">dns.google</code>, fallback <code class="mono">cloudflare-dns.com</code>) and Azure Front Door headers are estimated from our nearest Cloudflare Worker (<code class="mono">/api/pop-hint</code>); the Deep Local Script verifies both directly on your device.</li>
         <li><strong>Strict script privacy:</strong> The static SHA-256 companion scripts never read your OS username or Wi-Fi SSID.</li>
-        <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes using a dual-slot session token shared between your local device and Cloud PC / VDA host check; each payload is scrubbed immediately upon merge and the session deletes once both complete or expire.</li>
+        <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes using a dual-slot session token shared between your local device and Cloud PC / VDA host check (including a token-authenticated cache of your browser &amp; client checks so the Cloud PC / VDA upload page can display the combined end-to-end report if corporate firewalls block uploads); each upload slot is scrubbed immediately upon merge and the entire session deletes once both complete or expire.</li>
         <li><strong>Workers AI &amp; Turnstile:</strong> Optional AI analysis uses zero-data-retention Cloudflare Workers AI with IP and hostname redaction enabled by default, protected by invisible Cloudflare Turnstile subject to the <a href="${DOC_LINKS.turnstilePrivacy}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Cloudflare Turnstile Privacy Addendum</a>.</li>
         <li><strong>Anonymous aggregate statistics:</strong> To spot failing endpoints, reliability trends, and abuse attempts, the app logs strictly anonymous counts (verdict, OS/browser family, country/PoP, check pass/fail/latency totals, AI guardrail block counts, and sanitized error codes). Raw IP addresses, hostnames, usernames, Wi-Fi SSIDs, and custom FQDNs are never recorded.</li>
         <li><strong>Issue reporting:</strong> Submitting the Report Issue / Suggest Feature form posts directly to this project's public GitHub repository; attaching a redacted diagnostic summary is optional and previewed before submit.</li>
@@ -2127,6 +2171,9 @@ function applyManualImportedReport(parsed: ScanReport, sourceLabel: string) {
     state.companion.clientMerged = true;
     state.companion.clientCheckCount = parsed.checks.length;
     state.companion.mergedNotice = `Imported ${parsed.checks.length} local checks from ${sourceLabel}.`;
+    if (state.companion.session && !state.companion.hostMerged) {
+      void syncClientSnapshotToSession();
+    }
     if (state.deepScanPrompt.open && !state.companion.hostMerged) {
       state.deepScanPrompt.step = "host";
       state.companion.osTab = "host";
@@ -2215,6 +2262,35 @@ function getOrCreateSessionUploadDialog(): HTMLDialogElement {
   return dlg;
 }
 
+async function hydrateCachedClientSnapshot(target: SessionUploadTarget) {
+  state.sessionUpload.loadingSnapshot = true;
+  if (state.sessionUpload.open) syncSessionUploadDialog(false);
+  try {
+    const res = await fetch(`/api/sessions/${target.sessionId}?includeSnapshot=1`, {
+      cache: "no-store",
+      headers: { "X-Write-Token": target.writeToken },
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as SessionGetResponse;
+    if (data.clientSnapshot) {
+      const snapshot = parseImportedScanJson(data.clientSnapshot);
+      const merged = mergeReports(state.report, snapshot);
+      setReport(merged);
+      state.sessionUpload.cachedClientCount = snapshot.checks.length;
+      if (snapshot.context.sources.includes("local_script") || snapshot.localClient) {
+        state.companion.clientMerged = true;
+        state.companion.clientCheckCount = snapshot.checks.filter((c) => c.origin !== "browser").length || snapshot.checks.length;
+      }
+      render();
+    }
+  } catch {
+    // Best-effort hydration; modal still works for host-only view
+  } finally {
+    state.sessionUpload.loadingSnapshot = false;
+    if (state.sessionUpload.open) syncSessionUploadDialog(false);
+  }
+}
+
 function openSessionUploadDialog(target: SessionUploadTarget) {
   lastUploadedReportFallback = null;
   lastUploadedRawJson = null;
@@ -2227,6 +2303,8 @@ function openSessionUploadDialog(target: SessionUploadTarget) {
     uploaded: false,
     error: null,
     hasParsedFallback: false,
+    loadingSnapshot: true,
+    cachedClientCount: null,
     pastedText: "",
     copiedJson: false,
   };
@@ -2238,6 +2316,7 @@ function openSessionUploadDialog(target: SessionUploadTarget) {
     // Ignore history API restrictions
   }
   syncSessionUploadDialog(true);
+  snapshotHydrationPromise = hydrateCachedClientSnapshot(target);
 }
 
 function closeSessionUploadDialog() {
@@ -2345,8 +2424,9 @@ function syncSessionUploadDialog(ensureOpen: boolean) {
     }
   });
 
-  dlg.querySelector("#btn-session-upload-view-here")?.addEventListener("click", () => {
+  dlg.querySelector("#btn-session-upload-view-here")?.addEventListener("click", async () => {
     if (!lastUploadedReportFallback) return;
+    if (snapshotHydrationPromise) await snapshotHydrationPromise;
     closeSessionUploadDialog();
     applyManualImportedReport(lastUploadedReportFallback, state.sessionUpload.fileName ?? "uploaded JSON");
   });
@@ -2356,7 +2436,7 @@ function syncSessionUploadDialog(ensureOpen: boolean) {
     state.sessionUpload.pastedText = pasteInput.value;
   });
 
-  dlg.querySelector("#btn-session-upload-paste-view")?.addEventListener("click", () => {
+  dlg.querySelector("#btn-session-upload-paste-view")?.addEventListener("click", async () => {
     const raw = (pasteInput?.value ?? state.sessionUpload.pastedText ?? "").trim();
     if (!raw) {
       state.sessionUpload.error = "Paste the JSON contents from your saved report file first.";
@@ -2368,6 +2448,7 @@ function syncSessionUploadDialog(ensureOpen: boolean) {
       lastUploadedReportFallback = parsed;
       lastUploadedRawJson = raw;
       state.sessionUpload.hasParsedFallback = true;
+      if (snapshotHydrationPromise) await snapshotHydrationPromise;
       closeSessionUploadDialog();
       applyManualImportedReport(parsed, "pasted JSON");
     } catch (err) {

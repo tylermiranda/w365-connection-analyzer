@@ -1163,8 +1163,10 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
       uploaded: false,
       error: null,
       hasParsedFallback: false,
+      cachedClientCount: 18,
     });
     expect(pendingHtml).toContain("Cloud PC / VDA Host Slot");
+    expect(pendingHtml).toContain("Client results loaded (18 checks)");
     expect(pendingHtml).toContain("w365check-host-results.json");
     expect(pendingHtml).toContain('id="session-upload-dropzone"');
     expect(pendingHtml).toContain('id="session-upload-paste-input"');

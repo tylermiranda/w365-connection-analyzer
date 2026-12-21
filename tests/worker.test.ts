@@ -101,6 +101,7 @@ function createMockD1() {
       payload_json: string | null;
       host_status: "pending" | "ready" | "consumed";
       host_payload_json: string | null;
+      client_snapshot_json: string | null;
       created_at: number;
       expires_at: number;
     }
@@ -148,9 +149,19 @@ function createMockD1() {
         payload_json: null,
         host_status: "pending",
         host_payload_json: null,
+        client_snapshot_json: null,
         created_at: created,
         expires_at: expires,
       });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.includes("UPDATE sessions SET client_snapshot_json = ?")) {
+      const [snapshot, id, nowSec] = bindings as [string, string, number];
+      const row = sessions.get(id);
+      if (!row || row.expires_at <= nowSec) {
+        return { success: true, meta: { changes: 0 } };
+      }
+      row.client_snapshot_json = snapshot;
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.includes("UPDATE sessions SET host_status = 'ready'")) {
@@ -736,6 +747,67 @@ describe("Worker D1 Ephemeral Sessions", () => {
       sessionId,
     );
     expect(gone.status).toBe(404);
+  });
+
+  it("caches and updates clientSnapshot via ?slot=snapshot and requires X-Write-Token on ?includeSnapshot=1", async () => {
+    const { env } = makeEnv();
+    const createRes = await handleCreateSession(env);
+    const { sessionId, writeToken } = (await createRes.json()) as {
+      sessionId: string;
+      writeToken: string;
+    };
+
+    // Cache browser-only snapshot first
+    const snap1 = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=snapshot`, {
+        method: "POST",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({ schemaVersion: "1.0", context: { sources: ["browser"] }, checks: [{ id: "B-W365-RDWEB" }] }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(snap1.status).toBe(200);
+
+    // Update snapshot after local client script merges (updatable during active 15m TTL)
+    const snap2 = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=snapshot`, {
+        method: "POST",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({
+          schemaVersion: "1.0",
+          context: { sources: ["browser", "local_script"] },
+          localClient: { osName: "Windows 11" },
+          checks: [{ id: "B-W365-RDWEB" }, { id: "L-W365-SHORTPATH-UDP" }],
+        }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(snap2.status).toBe(200);
+
+    // Without X-Write-Token, includeSnapshot=1 MUST NOT leak clientSnapshot
+    const unauthGet = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?includeSnapshot=1`),
+      env,
+      sessionId,
+    );
+    const unauthBody = (await unauthGet.json()) as { clientSnapshot?: unknown };
+    expect(unauthBody.clientSnapshot).toBeUndefined();
+
+    // With valid X-Write-Token, includeSnapshot=1 returns the latest cached browser+client snapshot
+    const authGet = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?includeSnapshot=1`, {
+        headers: { "X-Write-Token": writeToken },
+      }),
+      env,
+      sessionId,
+    );
+    const authBody = (await authGet.json()) as {
+      clientSnapshot?: { context: { sources: string[] }; checks: Array<{ id: string }> };
+    };
+    expect(authBody.clientSnapshot?.context.sources).toEqual(["browser", "local_script"]);
+    expect(authBody.clientSnapshot?.checks).toHaveLength(2);
   });
 
   it("rejects invalid write token with 403 and oversized payload with 413", async () => {

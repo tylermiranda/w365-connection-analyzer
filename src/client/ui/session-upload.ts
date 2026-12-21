@@ -13,6 +13,8 @@ export interface SessionUploadUiState {
   uploaded: boolean;
   error: string | null;
   hasParsedFallback: boolean;
+  loadingSnapshot?: boolean;
+  cachedClientCount?: number | null;
   pastedText?: string;
   copiedJson?: boolean;
 }
@@ -93,6 +95,20 @@ export function renderSessionUploadDialogInner(state: SessionUploadUiState): str
         : `<p class="deep-scan-lead">
             Select or drop your saved <code class="mono">${escapeHtml(expectedFile)}</code> file below to send it directly into your active 15-minute scan session. Your original browser tab (with all of your browser &amp; local results) will merge it automatically.
           </p>
+
+          ${
+            state.cachedClientCount && state.cachedClientCount > 0
+              ? `<div class="step-complete-banner" style="margin-bottom:12px;">
+                  <span class="status-dot pass"></span>
+                  <span><strong>Client results loaded (${state.cachedClientCount} checks):</strong> Your browser &amp; local device checks from this session are cached and will merge automatically when you paste or view your Cloud PC / VDA results here.</span>
+                </div>`
+              : state.loadingSnapshot
+                ? `<div class="session-banner" style="margin-top:0; margin-bottom:12px;">
+                    <span class="status-dot running"></span>
+                    <span>Loading cached browser &amp; client results from your active session...</span>
+                  </div>`
+                : ""
+          }
 
           <label class="upload-dropzone${state.uploading ? " uploading" : ""}" id="session-upload-dropzone" for="session-upload-file">
             <input type="file" id="session-upload-file" accept=".json,application/json" ${state.uploading ? "disabled" : ""} style="display:none;" />

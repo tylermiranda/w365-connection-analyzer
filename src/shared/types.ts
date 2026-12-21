@@ -540,6 +540,7 @@ export interface SessionGetResponse {
   expiresAt: string;
   payload?: unknown;
   hostPayload?: unknown;
+  clientSnapshot?: unknown;
 }
 
 export interface HealthResponse {

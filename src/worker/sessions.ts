@@ -183,11 +183,14 @@ export async function handleUploadSession(
 
   const url = new URL(request.url);
   const rawSlot = url.searchParams.get("slot")?.trim().toLowerCase() ?? "";
-  if (rawSlot && rawSlot !== "client" && rawSlot !== "host") {
-    return jsonResponse({ ok: false, error: "Invalid upload slot. Expected 'client' or 'host'." }, 400);
+  if (rawSlot && rawSlot !== "client" && rawSlot !== "host" && rawSlot !== "snapshot") {
+    return jsonResponse(
+      { ok: false, error: "Invalid upload slot. Expected 'client', 'host', or 'snapshot'." },
+      400,
+    );
   }
-  const explicitSlot: "client" | "host" | null =
-    rawSlot === "client" || rawSlot === "host" ? rawSlot : null;
+  const explicitSlot: "client" | "host" | "snapshot" | null =
+    rawSlot === "client" || rawSlot === "host" || rawSlot === "snapshot" ? rawSlot : null;
 
   const token = request.headers.get("X-Write-Token")?.trim() ?? "";
   if (!token || token.length < 16) {
@@ -272,6 +275,21 @@ export async function handleUploadSession(
 
   const targetSlot = explicitSlot ?? inferUploadSlot(parsed as Record<string, unknown>);
 
+  if (targetSlot === "snapshot") {
+    const updateRes = await env.DB.prepare(
+      `UPDATE sessions SET client_snapshot_json = ?
+       WHERE id = ? AND expires_at > ?`,
+    )
+      .bind(rawText, sessionId, nowSec)
+      .run();
+
+    if ((updateRes.meta?.changes ?? 0) === 0) {
+      return jsonResponse({ ok: false, error: "Session not found or expired." }, 404);
+    }
+
+    return jsonResponse({ ok: true, status: "cached", slot: "snapshot" }, 200);
+  }
+
   if (targetSlot === "host") {
     const updateRes = await env.DB.prepare(
       `UPDATE sessions SET host_status = 'ready', host_payload_json = ?
@@ -312,17 +330,19 @@ export async function handleGetSession(
 
   const nowSec = Math.floor(Date.now() / 1000);
   const row = await env.DB.prepare(
-    `SELECT id, status, client_consumed, payload_json, host_status, host_payload_json, expires_at
+    `SELECT id, write_token_hash, status, client_consumed, payload_json, host_status, host_payload_json, client_snapshot_json, expires_at
      FROM sessions WHERE id = ?`,
   )
     .bind(sessionId)
     .first<{
       id: string;
+      write_token_hash?: string;
       status: "pending" | "ready";
       client_consumed?: number | null;
       payload_json: string | null;
       host_status?: SessionSlotStatus | null;
       host_payload_json?: string | null;
+      client_snapshot_json?: string | null;
       expires_at: number;
     }>();
 
@@ -332,9 +352,25 @@ export async function handleGetSession(
 
   const url = new URL(request.url);
   const consume = url.searchParams.get("consume") === "1";
+  const includeSnapshot = url.searchParams.get("includeSnapshot") === "1";
 
   const clientStatus: SessionSlotStatus = row.client_consumed ? "consumed" : row.status;
   const hostStatus: SessionSlotStatus = row.host_status ?? "pending";
+
+  let clientSnapshot: unknown;
+  if (includeSnapshot && row.client_snapshot_json && row.write_token_hash) {
+    const token = request.headers.get("X-Write-Token")?.trim() ?? "";
+    if (token.length >= 16) {
+      const providedHash = await sha256Hex(token);
+      if (timingSafeEqual(providedHash, row.write_token_hash)) {
+        try {
+          clientSnapshot = JSON.parse(row.client_snapshot_json);
+        } catch {
+          clientSnapshot = undefined;
+        }
+      }
+    }
+  }
 
   let payload: unknown;
   if (clientStatus === "ready" && row.payload_json) {
@@ -382,6 +418,7 @@ export async function handleGetSession(
     expiresAt: new Date(row.expires_at * 1000).toISOString(),
     ...(payload !== undefined ? { payload } : {}),
     ...(hostPayload !== undefined ? { hostPayload } : {}),
+    ...(clientSnapshot !== undefined ? { clientSnapshot } : {}),
   };
 
   return jsonResponse(body, 200);
