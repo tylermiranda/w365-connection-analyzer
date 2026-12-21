@@ -380,12 +380,16 @@ export class GlobeController {
   private resize(): void {
     if (!this.viewport || !this.canvas) return;
     const rect = this.viewport.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    this.width = rect.width;
-    this.height = rect.height;
-    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(this.width * this.dpr);
-    this.canvas.height = Math.round(this.height * this.dpr);
+    const nextW = Math.round(rect.width);
+    const nextH = Math.round(rect.height);
+    if (nextW <= 0 || nextH <= 0) return;
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (nextW === this.width && nextH === this.height && nextDpr === this.dpr) return;
+    this.width = nextW;
+    this.height = nextH;
+    this.dpr = nextDpr;
+    this.canvas.width = Math.round(nextW * nextDpr);
+    this.canvas.height = Math.round(nextH * nextDpr);
   }
 
   private startLoop(): void {

@@ -3713,6 +3713,7 @@ dialog.deep-scan-dialog {
   background: radial-gradient(circle at 38% 35%, #131f3a 0%, #0b1120 68%, #070b15 100%);
   border: 1px solid var(--border);
   border-radius: 10px;
+  height: 460px;
   min-height: 430px;
   overflow: hidden;
   cursor: grab;
@@ -3725,6 +3726,8 @@ dialog.deep-scan-dialog {
 }
 
 #globe-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   display: block;
@@ -4494,6 +4497,7 @@ dialog.deep-scan-dialog {
     grid-template-columns: 1fr;
   }
   .globe-viewport {
+    height: 360px;
     min-height: 340px;
   }
 }

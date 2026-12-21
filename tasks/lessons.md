@@ -10,6 +10,10 @@
 - **Rule**: Never approximate world geography with coarse hand-drawn polygons. Always use real Natural Earth TopoJSON (`world-atlas` + `us-atlas`) with `d3-geo` (or a full vector map engine) so coastlines, lakes, country borders, and US states are crisp at regional zoom.
 - **Correct approach**: Bundle real Natural Earth TopoJSON geometry, render 3D ground-projected arc shadows + comet trails, format city labels concisely without arbitrary slicing, run screen-space label collision avoidance, and dock the active node inspector HUD cleanly in a viewport corner so it never obscures routes or pins.
 
+## 2026-12-21 — Always Position ResizeObserver-Driven HiDPI `<canvas>` Elements Out-of-Flow (`position: absolute; inset: 0`)
+- **Mistake**: Left `#globe-canvas` in normal document flow inside a CSS Grid cell that only specified `min-height` (no explicit `height`). On Retina/HiDPI displays (`devicePixelRatio >= 2`), setting `canvas.height = rect.height * dpr` expanded the intrinsic height of the in-flow canvas, stretching the container, firing `ResizeObserver` again, and creating an infinite vertical growth loop that forced the page to scroll.
+- **Rule**: Whenever a `<canvas>` is resized via `ResizeObserver` using `devicePixelRatio`, ALWAYS style the canvas `position: absolute; inset: 0; width: 100%; height: 100%` inside a parent with an explicit `height` (and bail out of `resize()` when rounded dimensions + DPR are unchanged). Always test Playwright visual QA with `device_scale_factor=2`.
+
 ## 2026-12-21 — PowerShell `?` Variable-Name Bleed & `SilentlyContinue` Swallowing `try/catch`
 - **Mistake**: In `public/scripts/w365check.ps1`, wrote `"https://.../api/sessions/$Session?slot=$slot"` and called `Invoke-RestMethod` inside `try/catch` without `-ErrorAction Stop` while `$ErrorActionPreference = "SilentlyContinue"` was set globally.
 - **Root cause**:

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -407,5 +407,14 @@ describe("PoP merge precedence, 3-hop host routing, redaction & UI rendering", (
     } finally {
       if (existsSync(outJsonPath)) unlinkSync(outJsonPath);
     }
+  });
+
+  it("prevents HiDPI ResizeObserver infinite canvas growth by keeping #globe-canvas out-of-flow inside a bounded .globe-viewport", () => {
+    const css = readFileSync(resolve(process.cwd(), "src/client/styles/main.css"), "utf8");
+    const canvasBlock = css.match(/#globe-canvas\s*\{[^}]*\}/)?.[0] ?? "";
+    const viewportBlock = css.match(/\.globe-viewport\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(canvasBlock).toContain("position: absolute");
+    expect(canvasBlock).toContain("inset: 0");
+    expect(viewportBlock).toMatch(/\bheight\s*:/);
   });
 });
