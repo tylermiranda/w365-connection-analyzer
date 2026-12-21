@@ -20,3 +20,7 @@
   1. In PowerShell, `?` is a valid character inside variable names, so `$Session?slot` parsed as a single undefined variable (`$null`), producing `/api/sessions/=host`.
   2. `Invoke-RestMethod` emits a non-terminating error; with `$ErrorActionPreference = "SilentlyContinue"`, `try/catch` silently skipped the `catch` block and hid both the HTTP error and the fallback `#upload=` URL.
 - **Rule**: Always brace variables in PowerShell double-quoted URLs (`${Session}?slot=${slot}`), always pass `-ErrorAction Stop` on cmdlets inside `try/catch` when `$ErrorActionPreference` is `"SilentlyContinue"`, and test URL interpolation with actual `pwsh` execution.
+
+## 2026-12-21 — Keep `package-lock.json` Compatible with CI's Node 22 / npm 10 `npm ci`
+- **Mistake**: Ran `npm install` locally under Node 26 / npm 11, which updated `package-lock.json` in a way that caused `npm ci` under GitHub Actions (Node 22 / npm 10) to fail with `Missing: vitest@5.1.2 from lock file` due to optional peer dependency resolution differences in `wrangler` (`@cloudflare/workers-utils`).
+- **Rule**: Whenever modifying `package.json` dependencies locally on npm 11+, always regenerate/verify `package-lock.json` with `npx -y npm@10.9.2 install && npx -y npm@10.9.2 ci` (matching `.github/workflows/deploy.yml` Node 22) and watch the GitHub Actions deploy run to completion.
