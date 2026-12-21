@@ -139,6 +139,24 @@ export function buildCompanionCommand(
   return parts.join(" ");
 }
 
+export function buildOfflineCommand(
+  osTab: CompanionTab,
+  profile: ProtocolProfile,
+  workspaceFqdn: string,
+  netscalerFqdn: string,
+  selectedPlugins?: readonly PluginCheckId[],
+): string {
+  const base = buildCompanionCommand(
+    osTab,
+    null,
+    profile,
+    workspaceFqdn,
+    netscalerFqdn,
+    selectedPlugins,
+  );
+  return osTab === "macos" ? `${base} --no-upload` : `${base} -NoUpload`;
+}
+
 export function buildHomeOneLiner(
   osTab: CompanionTab,
   session: SessionCreateResponse | null,
@@ -279,6 +297,14 @@ export function renderCompanionCard(
     netscalerFqdn,
     state.selectedPlugins,
   );
+  const offlineCmd = buildOfflineCommand(
+    state.osTab,
+    profile,
+    workspaceFqdn,
+    netscalerFqdn,
+    state.selectedPlugins,
+  );
+  const outFileName = isHost ? "w365check-host-results.json" : "w365check-results.json";
   const selectedSet = new Set(state.selectedPlugins);
 
   const introCopy = isHost
@@ -347,16 +373,40 @@ export function renderCompanionCard(
       <details style="margin-top:12px; font-size:12.5px; color:var(--muted);">
         <summary style="cursor:pointer; font-weight:600; color:var(--muted);">${
           isHost
-            ? "Download &amp; verify first (managed / corporate Cloud PCs)"
-            : "Download &amp; verify first (managed / corporate PCs)"
+            ? "Blocked by corporate firewall or manual upload? (Cloud PC / VDA)"
+            : "Download &amp; verify first / blocked by corporate firewall?"
         }</summary>
         <div style="margin-top:8px;">
-          <div style="margin-bottom:8px;">
-            <a class="btn btn-secondary btn-sm" href="${scriptPath}" download="${fileName}">Download ${fileName}</a>
-          </div>
-          <div class="cmd-box" style="margin-bottom:6px;">
-            <code class="cmd-code" id="companion-manual-cmd-text">${escapeHtml(manualCmd)}</code>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-manual-cmd" title="Copy manual command">Copy</button>
+          <p style="margin:0 0 8px; font-size:12px; line-height:1.45; color:var(--muted);">
+            Corporate proxies, Zscaler, or VDA egress rules may block <code class="mono">w365check.tylermiranda.com</code> and prevent auto-upload. Run offline and import manually instead:
+          </p>
+          <ol class="manual-steps-list">
+            <li>
+              <strong>Download &amp; copy:</strong>
+              <div style="margin-top:4px;">
+                <a class="btn btn-secondary btn-sm" href="${scriptPath}" download="${fileName}">Download ${fileName}</a>
+              </div>
+            </li>
+            <li>
+              <strong>Run offline (saves <code class="mono">${outFileName}</code>):</strong>
+              <div class="cmd-box" style="margin:4px 0 6px;">
+                <code class="cmd-code" id="companion-offline-cmd-text">${escapeHtml(offlineCmd)}</code>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-offline-cmd" title="Copy offline command">Copy</button>
+              </div>
+            </li>
+            <li>
+              <strong>Import the JSON back here</strong> (merges without overwriting):
+              <div style="margin-top:4px;">
+                <button type="button" class="btn btn-secondary btn-sm" data-trigger-import>Import JSON File</button>
+              </div>
+            </li>
+          </ol>
+          <div style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+            <div style="font-size:11.5px; font-weight:600; color:var(--ink); margin-bottom:4px;">Or download &amp; run with live auto-upload:</div>
+            <div class="cmd-box" style="margin-bottom:6px;">
+              <code class="cmd-code" id="companion-manual-cmd-text">${escapeHtml(manualCmd)}</code>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-manual-cmd" title="Copy manual command">Copy</button>
+            </div>
           </div>
           <div class="mono" style="font-size:11px; color:var(--quiet); word-break:break-all;">
             SHA-256 (${fileName}): ${escapeHtml(hash)}

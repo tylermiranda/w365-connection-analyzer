@@ -46,6 +46,7 @@ import { renderAiAndExportCard, type AiUiState } from "./ui/ai-panel";
 import {
   buildCompanionCommand,
   buildHomeOneLiner,
+  buildOfflineCommand,
   normalizePluginSelection,
   renderCompanionCard,
   type CompanionTab,
@@ -516,8 +517,14 @@ function startSessionPolling(sessionId: string) {
           state.companion.clientMerged = true;
           state.companion.clientCheckCount = incoming.checks.length;
           state.companion.mergedNotice = `Merged ${incoming.checks.length} local checks (${passCount} passed).`;
-          if (state.deepScanPrompt.open) {
-            closeDeepScanDialog();
+          if (state.deepScanPrompt.open && !hasHostPayload && !state.companion.hostMerged) {
+            // Keep modal open and seamlessly advance to Cloud PC / VDA Host Check with the same token
+            state.companion.osTab = "host";
+            state.companion.sourceCode = null;
+            state.deepScanPrompt.copiedTarget = null;
+            if (state.deepScanPrompt.showSource) {
+              void loadStaticScriptSource();
+            }
           }
 
           const w365Udp = incoming.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP");
@@ -574,8 +581,18 @@ function startSessionPolling(sessionId: string) {
         if (bothComplete) {
           state.companion.session = null;
           stopSessionPolling();
+          if (state.deepScanPrompt.open) {
+            closeDeepScanDialog();
+          }
         } else {
           render();
+          if (state.deepScanPrompt.open) {
+            if (hasHostPayload) {
+              closeDeepScanDialog();
+            } else {
+              syncDeepScanDialog(false);
+            }
+          }
         }
 
         triggerDeepScanArrival();
@@ -1238,7 +1255,7 @@ function wireEvents() {
     state.companion.sourceCode = null;
     void ensureCompanionSession({ startPolling: true });
     render();
-    document.getElementById("companion-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    openDeepScanDialog();
   });
 
   document.getElementById("btn-add-browser-probes")?.addEventListener("click", () => {
@@ -1246,21 +1263,53 @@ function wireEvents() {
       void runBrowserCheck();
     }
   });
-  document.getElementById("btn-import-json")?.addEventListener("click", () => {
+  const triggerJsonImport = () => {
     document.getElementById("file-import-input")?.click();
+  };
+  document.getElementById("btn-import-json")?.addEventListener("click", triggerJsonImport);
+  document.querySelectorAll<HTMLButtonElement>("[data-trigger-import]").forEach((btn) => {
+    btn.addEventListener("click", triggerJsonImport);
   });
 
   document.getElementById("file-import-input")?.addEventListener("change", async (e) => {
-    const file = (e.target as HTMLInputElement).files?.[0];
+    const inputEl = e.target as HTMLInputElement;
+    const file = inputEl.files?.[0];
     if (!file) return;
     try {
       const parsed = parseImportedScanJson(JSON.parse(await file.text()));
       const merged = mergeReports(state.report, parsed);
       setReport(merged);
+      const isHostImport =
+        Boolean(parsed.hostClient) ||
+        parsed.context.sources.includes("host_script") ||
+        (parsed.checks.length > 0 && parsed.checks.every((c) => c.hostOnly || c.origin === "host_script"));
+      if (isHostImport) {
+        state.companion.hostMerged = true;
+        state.companion.hostCheckCount = parsed.checks.length;
+        state.companion.mergedNotice = state.companion.clientMerged
+          ? `Merged local (${state.companion.clientCheckCount ?? 0}) + Cloud PC / VDA host (${parsed.checks.length}) checks.`
+          : `Imported ${parsed.checks.length} Cloud PC / VDA host checks from ${file.name}.`;
+        if (state.deepScanPrompt.open) {
+          closeDeepScanDialog();
+        }
+      } else {
+        state.companion.clientMerged = true;
+        state.companion.clientCheckCount = parsed.checks.length;
+        state.companion.mergedNotice = `Imported ${parsed.checks.length} local checks from ${file.name}.`;
+        if (state.deepScanPrompt.open && !state.companion.hostMerged) {
+          state.companion.osTab = "host";
+          state.companion.sourceCode = null;
+          state.deepScanPrompt.copiedTarget = null;
+          syncDeepScanDialog(false);
+        }
+      }
+      render();
       triggerDeepScanArrival();
       showToast(`Imported ${parsed.checks.length} checks from ${file.name}.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Invalid JSON scan file.");
+    } finally {
+      inputEl.value = "";
     }
   });
 
@@ -1344,10 +1393,8 @@ function wireEvents() {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
-    const modalOsTab: "windows" | "macos" =
-      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildHomeOneLiner(
-      modalOsTab,
+      state.companion.osTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1376,10 +1423,8 @@ function wireEvents() {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
-    const modalOsTab: "windows" | "macos" =
-      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildCompanionCommand(
-      modalOsTab,
+      state.companion.osTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1388,6 +1433,28 @@ function wireEvents() {
     );
     await navigator.clipboard.writeText(cmd);
     showToast("Copied manual command to clipboard.");
+  });
+
+  document.getElementById("btn-copy-offline-cmd")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
+    const cmd = buildOfflineCommand(
+      state.companion.osTab,
+      state.profile,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
+      state.companion.selectedPlugins,
+    );
+    await navigator.clipboard.writeText(cmd);
+    showToast("Copied offline (-NoUpload) command. Import the saved JSON file after it finishes.");
   });
 
   const handleManualTextCopy = () => {
@@ -1616,7 +1683,7 @@ function syncDeepScanDialog(ensureOpen: boolean) {
 
   dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-os]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const nextOs = btn.dataset.deepScanOs as "windows" | "macos";
+      const nextOs = btn.dataset.deepScanOs as CompanionTab;
       if (state.companion.osTab === nextOs) return;
       state.companion.osTab = nextOs;
       state.companion.sourceCode = null;
@@ -1628,6 +1695,23 @@ function syncDeepScanDialog(ensureOpen: boolean) {
         syncDeepScanDialog(false);
       }
     });
+  });
+
+  dlg.querySelector("#btn-deep-scan-switch-host")?.addEventListener("click", () => {
+    state.companion.osTab = "host";
+    state.companion.sourceCode = null;
+    state.deepScanPrompt.copiedTarget = null;
+    void ensureCompanionSession({ startPolling: true });
+    if (state.deepScanPrompt.showSource || state.companion.showSource) {
+      void loadStaticScriptSource();
+    } else {
+      render();
+      syncDeepScanDialog(false);
+    }
+  });
+
+  dlg.querySelector("#btn-deep-scan-import")?.addEventListener("click", () => {
+    document.getElementById("file-import-input")?.click();
   });
 
   dlg.querySelector("#btn-deep-scan-toggle-source")?.addEventListener("click", () => {
@@ -1643,7 +1727,7 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     }
   });
 
-  const flashCopied = (target: "one-liner" | "manual") => {
+  const flashCopied = (target: "one-liner" | "manual" | "offline") => {
     state.deepScanPrompt.copiedTarget = target;
     syncDeepScanDialog(false);
     if (deepScanCopiedTimer) window.clearTimeout(deepScanCopiedTimer);
@@ -1667,10 +1751,8 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
-    const modalOsTab: "windows" | "macos" =
-      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildHomeOneLiner(
-      modalOsTab,
+      state.companion.osTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1697,10 +1779,8 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
-    const modalOsTab: "windows" | "macos" =
-      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildCompanionCommand(
-      modalOsTab,
+      state.companion.osTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1710,6 +1790,32 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     try {
       await navigator.clipboard.writeText(cmd);
       flashCopied("manual");
+    } catch {
+      showToast("Could not access clipboard. Select and copy the command manually.");
+    }
+  });
+
+  dlg.querySelector("#btn-deep-scan-copy-offline")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
+    const cmd = buildOfflineCommand(
+      state.companion.osTab,
+      state.profile,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
+      state.companion.selectedPlugins,
+    );
+    try {
+      await navigator.clipboard.writeText(cmd);
+      flashCopied("offline");
     } catch {
       showToast("Could not access clipboard. Select and copy the command manually.");
     }

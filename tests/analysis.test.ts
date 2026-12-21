@@ -18,6 +18,7 @@ import { detectLatencySpikes } from "../src/client/probes/network";
 import {
   buildCompanionCommand,
   buildHomeOneLiner,
+  buildOfflineCommand,
   renderCompanionCard,
 } from "../src/client/ui/companion-panel";
 import {
@@ -322,7 +323,9 @@ describe("Companion Script Panel UX", () => {
       "",
     );
     expect(html).toContain(`id="companion-cmd-text">${winOneLiner.replace("-Profile Citrix", "-Profile All").replace(" -WorkspaceFqdn ws.corp.com -NetScalerFqdn gw.corp.com", "")}</code>`);
-    expect(html).toContain("Download &amp; verify first (managed / corporate PCs)");
+    expect(html).toContain("Download &amp; verify first / blocked by corporate firewall?");
+    expect(html).toContain(`id="companion-offline-cmd-text"`);
+    expect(html).toContain(`data-trigger-import`);
     expect(html).toContain(`id="companion-manual-cmd-text"`);
     expect(html).toContain(`data-plugin-toggle="zoom" checked`);
     expect(html).toContain(`data-plugin-toggle="teams" checked`);
@@ -934,6 +937,14 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(w365Manual).toContain(`-Session ${session.sessionId}`);
     expect(w365Manual).toContain(`-Token ${session.writeToken}`);
     expect(w365Manual).not.toContain("-Plugins");
+
+    const hostOffline = buildOfflineCommand("host", "citrix", "", "", ["teams"]);
+    expect(hostOffline).toContain("-HostMode -Profile Citrix -Plugins teams -NoUpload");
+    expect(hostOffline).not.toContain("-Session");
+
+    const macOffline = buildOfflineCommand("macos", "all", "", "", ["zoom", "teams"]);
+    expect(macOffline).toContain("--profile all --no-upload");
+    expect(macOffline).not.toContain("--session");
   });
 
   it("renders 3-tab Companion card and dual-slot live status strip", () => {

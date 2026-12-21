@@ -182,12 +182,13 @@ describe("Walkthrough Popover HTML & Target Anchor Regressions", () => {
     expect(lastRunning).toContain("Running...");
   });
 
-  it("mentions Cloud PC / VDA and shared 15-minute session token in Step 3", () => {
+  it("mentions Cloud PC / VDA, shared 15-minute session token, and offline JSON import in Step 3", () => {
     const companionStep = WALKTHROUGH_STEPS.find((s) => s.id === "companion");
     expect(companionStep?.title).toContain("Cloud PC / VDA");
     expect(companionStep?.body).toContain("Cloud PC / VDA");
     expect(companionStep?.body).toContain("same 15-minute token");
-    expect(companionStep?.badge).toContain("Cloud PC / VDA");
+    expect(companionStep?.body).toContain("Import JSON");
+    expect(companionStep?.badge).toContain("offline JSON import");
   });
 
   it("emits data-tour-target anchors on verdict, companion, and assistant sections", () => {

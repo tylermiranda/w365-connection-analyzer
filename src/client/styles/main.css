@@ -1684,6 +1684,42 @@ dialog.deep-scan-dialog {
   color: var(--ink);
 }
 
+.corp-upload-callout {
+  margin-top: 10px;
+  padding: 11px 13px;
+  border-radius: 9px;
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.corp-upload-head {
+  font-size: 12.5px;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.corp-upload-copy {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.manual-steps-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.manual-steps-list strong {
+  color: var(--ink);
+}
+
 .deep-scan-manual {
   font-size: 12.5px;
   color: var(--muted);
@@ -1692,15 +1728,17 @@ dialog.deep-scan-dialog {
 .deep-scan-manual summary {
   cursor: pointer;
   font-weight: 600;
-  color: var(--muted);
-}
-
-.deep-scan-manual summary:hover {
   color: var(--ink);
 }
 
+.deep-scan-manual summary:hover {
+  color: var(--accent);
+}
+
 .deep-scan-manual-body {
-  margin-top: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .deep-scan-footer {

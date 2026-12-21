@@ -1363,8 +1363,9 @@ if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [s
     }
   } catch {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
-    Write-Host "Fallback: drag and drop $outFile directly into https://w365check.tylermiranda.com" -ForegroundColor Yellow
+    Write-Host "Corporate firewalls or proxies may block w365check.tylermiranda.com." -ForegroundColor Yellow
+    Write-Host "Manual upload: copy $outFile to the device running your browser tab and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor Yellow
   }
 } else {
-  Write-Host "Standalone mode: import $outFile into https://w365check.tylermiranda.com (or re-run with -Session and -Token)." -ForegroundColor Green
+  Write-Host "Offline / standalone mode: copy $outFile to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com (or re-run with -Session and -Token)." -ForegroundColor Green
 }

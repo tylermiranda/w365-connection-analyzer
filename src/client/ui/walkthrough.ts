@@ -72,8 +72,8 @@ export const WALKTHROUGH_STEPS: readonly WalkthroughStep[] = [
     selector: '[data-tour-target="companion"]',
     preferredPlacement: "left",
     title: "Go deeper on your PC & Cloud PC / VDA",
-    body: "Browsers cannot send raw UDP or inspect TLS certificates. Copy the Windows (.ps1) or macOS (.sh) one-liner on your local device, then optionally switch to the Cloud PC / VDA tab inside your VDI session—both reuse the same 15-minute token to merge end-to-end results live.",
-    badge: "Same 15m token · Local + Cloud PC / VDA",
+    body: "Browsers cannot send raw UDP or inspect TLS certificates. Copy the Windows (.ps1) or macOS (.sh) one-liner on your local device, then switch to the Cloud PC / VDA tab inside your VDI session—both reuse the same 15-minute token to merge live. If corporate firewalls block auto-upload, run offline (-NoUpload / --no-upload) and merge the saved JSON via Import JSON.",
+    badge: "Same 15m token · Live or offline JSON import",
   },
   {
     id: "assistant",

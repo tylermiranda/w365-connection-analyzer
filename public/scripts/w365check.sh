@@ -767,7 +767,7 @@ if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
     echo "Auto-upload skipped: --api-base must be https://w365check.tylermiranda.com." >&2
     exit 1
   fi
-  UPLOAD_URL="https://w365check.tylermiranda.com/api/sessions/${SESSION}"
+  UPLOAD_URL="https://w365check.tylermiranda.com/api/sessions/${SESSION}?slot=client"
   echo "Uploading ephemeral results (15-min TTL) to ${UPLOAD_URL} ..."
   if curl -fsS --proto =https --globoff --max-redirs 0 -X PUT \
     -H "Content-Type: application/json; charset=utf-8" \
@@ -775,6 +775,7 @@ if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
     --data-binary "@${OUT_FILE}" -- "$UPLOAD_URL" >/dev/null; then
     echo "Uploaded! Check your open browser tab to view the merged report."
   else
-    echo "Auto-upload failed. Drag and drop ${OUT_FILE} directly into https://w365check.tylermiranda.com." >&2
+    echo "Auto-upload failed (corporate firewalls or proxies may block w365check.tylermiranda.com)." >&2
+    echo "Manual upload: copy ${OUT_FILE} to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com." >&2
   fi
 fi
