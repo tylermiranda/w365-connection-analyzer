@@ -1,4 +1,5 @@
 import type { AnalysisResult, ScanReport } from "../../shared/types";
+import { hasDeepLocalData } from "./deep-scan-panel";
 
 function escapeHtml(s: string): string {
   return s
@@ -25,20 +26,186 @@ function formatNatShort(nat: string | undefined): string {
   return "Pending";
 }
 
+function renderScoreRingSvg(scoreNum: number | null, verdict: string): string {
+  const radius = 16;
+  const circumference = 2 * Math.PI * radius; // ~100.53
+  const pct = scoreNum !== null ? Math.max(0, Math.min(100, scoreNum)) / 100 : 0;
+  const offset = +(circumference * (1 - pct)).toFixed(2);
+  const ringCls =
+    scoreNum === null
+      ? "idle"
+      : verdict === "ready"
+        ? "ready"
+        : verdict === "blocked"
+          ? "blocked"
+          : "degraded";
+
+  const centerGlyph =
+    ringCls === "ready"
+      ? `<polyline class="ring-glyph" points="14.5 20.5 18.2 24 25.5 16.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></polyline>`
+      : ringCls === "degraded"
+        ? `<path class="ring-glyph" d="M20 14.5v6.5M20 25h.01" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>`
+        : ringCls === "blocked"
+          ? `<path class="ring-glyph" d="M16 16l8 8M24 16l-8 8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>`
+          : "";
+
+  return `
+    <svg class="readiness-ring ${ringCls}" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <circle class="ring-track" cx="20" cy="20" r="${radius}" stroke-width="3"></circle>
+      <circle class="ring-progress" cx="20" cy="20" r="${radius}" stroke-width="3" stroke-linecap="round"
+        stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset}"
+        transform="rotate(-90 20 20)"></circle>
+      ${centerGlyph}
+    </svg>
+  `;
+}
+
+interface MetricCellSpec {
+  label: string;
+  valueHtml: string;
+  compactText?: boolean;
+}
+
+function buildMetricsCells(
+  report: ScanReport | null,
+  analysis: AnalysisResult | null,
+): MetricCellSpec[] {
+  const scoreNum = finiteOrNull(analysis?.overallScore);
+  const verdictCls = safeStatusClass(analysis?.overallVerdict);
+  const scoreText = scoreNum !== null ? `${scoreNum}` : "--";
+
+  const scoreCell: MetricCellSpec = {
+    label: "Readiness Score",
+    valueHtml: `
+      <div class="metric-score-row">
+        ${renderScoreRingSvg(scoreNum, verdictCls)}
+        <div class="metric-value ${verdictCls}">${escapeHtml(scoreText)}<span class="metric-unit">/100</span></div>
+      </div>
+    `,
+  };
+
+  const isScriptOnly = hasDeepLocalData(report) && !report?.speed;
+
+  if (isScriptOnly && report) {
+    const w365Udp = report.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP");
+    const ctxEdt =
+      report.checks.find(
+        (c) => (c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443") && c.status === "pass",
+      ) ??
+      report.checks.find(
+        (c) => c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443",
+      );
+    const gwMs = finiteOrNull(report.localClient?.gatewayRttMs);
+    const mtu = finiteOrNull(report.localClient?.pathMtu);
+    const directTls = report.checks.filter((c) => !c.hostOnly && c.tlsInspection === "direct").length;
+    const inspectedTls = report.checks.filter((c) => !c.hostOnly && c.tlsInspection === "inspected").length;
+
+    let cell2: MetricCellSpec;
+    if (w365Udp) {
+      const ms = finiteOrNull(w365Udp.latencyMs);
+      cell2 = {
+        label: "W365 UDP 3478",
+        valueHtml:
+          w365Udp.status === "pass" && ms !== null
+            ? `<div class="metric-value ready">${escapeHtml(String(ms))} <span class="metric-unit">ms</span></div>`
+            : `<div class="metric-value degraded" style="font-size:16px;">${w365Udp.status === "pass" ? "Direct UDP" : "TCP Fallback"}</div>`,
+      };
+    } else if (gwMs !== null) {
+      cell2 = {
+        label: "Gateway RTT",
+        valueHtml: `<div class="metric-value">${escapeHtml(String(gwMs))} <span class="metric-unit">ms</span></div>`,
+      };
+    } else {
+      cell2 = {
+        label: "Checks Passed",
+        valueHtml: `<div class="metric-value ready">${escapeHtml(String(analysis?.counts.pass ?? 0))}<span class="metric-unit">/${escapeHtml(String(report.checks.filter((c) => !c.hostOnly).length))}</span></div>`,
+      };
+    }
+
+    let cell3: MetricCellSpec;
+    if (ctxEdt) {
+      const ms = finiteOrNull(ctxEdt.latencyMs);
+      cell3 = {
+        label: "Citrix EDT UDP 443",
+        valueHtml:
+          ctxEdt.status === "pass" && ms !== null
+            ? `<div class="metric-value ready">${escapeHtml(String(ms))} <span class="metric-unit">ms</span></div>`
+            : `<div class="metric-value degraded" style="font-size:16px;">${ctxEdt.status === "pass" ? "EDT Ready" : "TCP Fallback"}</div>`,
+      };
+    } else if (mtu !== null) {
+      cell3 = {
+        label: "Path MTU",
+        valueHtml: `<div class="metric-value">${escapeHtml(String(mtu))} <span class="metric-unit">B</span></div>`,
+      };
+    } else {
+      cell3 = {
+        label: "TLS Path",
+        valueHtml:
+          inspectedTls > 0
+            ? `<div class="metric-value blocked" style="font-size:16px;">TLS Inspected</div>`
+            : `<div class="metric-value ready" style="font-size:16px;">${directTls > 0 ? "Direct TLS" : "Verified"}</div>`,
+      };
+    }
+
+    let cell4: MetricCellSpec;
+    if (report.webrtc && report.webrtc.natType !== "unknown") {
+      cell4 = {
+        label: "NAT Type",
+        valueHtml: `<div class="metric-value" style="font-size:16px;">${escapeHtml(formatNatShort(report.webrtc.natType))}</div>`,
+      };
+    } else if (inspectedTls > 0 || directTls > 0) {
+      cell4 = {
+        label: "TLS Inspection",
+        valueHtml:
+          inspectedTls > 0
+            ? `<div class="metric-value blocked" style="font-size:16px;">MITM Detected</div>`
+            : `<div class="metric-value ready" style="font-size:16px;">Direct (${directTls})</div>`,
+      };
+    } else if (mtu !== null) {
+      cell4 = {
+        label: "Path MTU",
+        valueHtml: `<div class="metric-value">${escapeHtml(String(mtu))} <span class="metric-unit">B</span></div>`,
+      };
+    } else {
+      cell4 = {
+        label: "NAT Type",
+        valueHtml: `<div class="metric-value" style="font-size:16px;">${escapeHtml(formatNatShort(report.webrtc?.natType))}</div>`,
+      };
+    }
+
+    return [scoreCell, cell2, cell3, cell4];
+  }
+
+  const rttNum = finiteOrNull(report?.speed?.edgeRttMs);
+  const bwNum = finiteOrNull(report?.speed?.downloadMbps);
+  const rttText = rttNum !== null ? `${rttNum}` : "--";
+  const bwText = bwNum !== null ? `${bwNum}` : "--";
+  const natText = formatNatShort(report?.webrtc?.natType);
+
+  return [
+    scoreCell,
+    {
+      label: "Edge RTT",
+      valueHtml: `<div class="metric-value">${escapeHtml(rttText)} <span class="metric-unit">ms</span></div>`,
+    },
+    {
+      label: "Download Speed",
+      valueHtml: `<div class="metric-value">${escapeHtml(bwText)} <span class="metric-unit">Mbps</span></div>`,
+    },
+    {
+      label: "NAT Type",
+      valueHtml: `<div class="metric-value" style="font-size:16px;">${escapeHtml(natText)}</div>`,
+    },
+  ];
+}
+
 export function renderVerdictAndSchematic(
   report: ScanReport | null,
   analysis: AnalysisResult | null,
   isRunning: boolean,
 ): string {
-  const scoreNum = finiteOrNull(analysis?.overallScore);
-  const rttNum = finiteOrNull(report?.speed?.edgeRttMs);
-  const bwNum = finiteOrNull(report?.speed?.downloadMbps);
   const pathMtuNum = finiteOrNull(report?.localClient?.pathMtu);
-
-  const scoreText = scoreNum !== null ? `${scoreNum}` : "--";
-  const rttText = rttNum !== null ? `${rttNum}` : "--";
-  const bwText = bwNum !== null ? `${bwNum}` : "--";
-  const natText = formatNatShort(report?.webrtc?.natType);
+  const deepPresent = hasDeepLocalData(report);
 
   const dotClass = isRunning
     ? "running"
@@ -56,9 +223,11 @@ export function renderVerdictAndSchematic(
   const ctxStatus = safeStatusClass(analysis?.citrixVerdict.status) || "not_tested";
   const customStatus = safeStatusClass(analysis?.customNetScalerVerdict?.status) || "not_tested";
 
-  const w365Check = report?.checks.find(
-    (c) => c.id === "L-W365-SHORTPATH-UDP" || c.id === "B-W365-GATEWAY" || c.id === "B-W365-RDWEB",
-  );
+  const w365Check =
+    report?.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP" && c.status === "pass") ??
+    report?.checks.find(
+      (c) => c.id === "L-W365-SHORTPATH-UDP" || c.id === "B-W365-GATEWAY" || c.id === "B-W365-RDWEB",
+    );
   const ctxCheck =
     report?.checks.find(
       (c) => (c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443") && c.status === "pass",
@@ -75,13 +244,19 @@ export function renderVerdictAndSchematic(
   const vpnLabel =
     report?.localClient?.vpnOrSwgDetected && report.localClient.vpnOrSwgDetected.length > 0
       ? report.localClient.vpnOrSwgDetected.join(", ")
-      : localGwMs !== null
-        ? `Gateway ${localGwMs} ms`
-        : "Browser / Local NIC";
+      : localGwMs !== null && pathMtuNum !== null
+        ? `GW ${localGwMs} ms · MTU ${pathMtuNum}`
+        : localGwMs !== null
+          ? `Gateway ${localGwMs} ms`
+          : pathMtuNum !== null
+            ? `MTU ${pathMtuNum} B`
+            : "Browser / Local NIC";
 
   const ispLabel = report?.edge
     ? `${report.edge.colo ?? "Edge"} · ${report.edge.asOrganization ?? "ISP"}`
-    : "Cloudflare Edge";
+    : deepPresent
+      ? "Direct Local Probes"
+      : "Cloudflare Edge";
 
   const w365Lat = finiteOrNull(w365Check?.latencyMs);
   const ctxLat = finiteOrNull(ctxCheck?.latencyMs);
@@ -91,7 +266,7 @@ export function renderVerdictAndSchematic(
   const w365TlsNote = report?.checks.some((c) => c.category === "w365_native" && c.tlsInspection === "inspected")
     ? "TLS Inspected"
     : report?.checks.some((c) => c.category === "w365_native" && c.tlsInspection === "direct")
-      ? "Uninspected"
+      ? "Direct Uninspected TLS"
       : "TCP 443 / UDP 3478";
 
   const ctxTlsNote = report?.checks.some(
@@ -99,6 +274,19 @@ export function renderVerdictAndSchematic(
   )
     ? "TLS Inspected"
     : analysis?.citrixVerdict.transportLabel ?? "TCP+UDP 443 EDT / STUN";
+
+  const provenanceHtml =
+    analysis && !isRunning
+      ? `<p class="verdict-provenance">
+          <strong class="${deepPresent ? "deep" : ""}">${deepPresent ? "Deep Local Verified" : "Browser Scan"}</strong>
+          &middot; ${analysis.counts.pass} passed
+          &middot; ${analysis.counts.warn} warning${analysis.counts.warn === 1 ? "" : "s"}${
+            analysis.counts.fail > 0 ? ` &middot; ${analysis.counts.fail} blocked` : ""
+          }
+        </p>`
+      : "";
+
+  const metricCells = buildMetricsCells(report, analysis);
 
   return `
     <section class="verdict-sheet" data-tour-target="verdict" aria-label="Readiness summary and dual-lane connection schematic">
@@ -108,6 +296,7 @@ export function renderVerdictAndSchematic(
             <span class="status-dot ${dotClass}"></span>
             <h2 class="verdict-headline">${escapeHtml(headline)}</h2>
           </div>
+          ${provenanceHtml}
           <div class="verdict-badges">
             <span class="proto-pill ${w365Status}">
               <span class="status-dot ${w365Status}"></span>
@@ -129,22 +318,16 @@ export function renderVerdictAndSchematic(
         </div>
 
         <div class="metrics-strip">
-          <div class="metric-cell">
-            <span class="metric-label">Readiness Score</span>
-            <div class="metric-value">${escapeHtml(scoreText)}<span class="metric-unit">/100</span></div>
-          </div>
-          <div class="metric-cell">
-            <span class="metric-label">Edge RTT</span>
-            <div class="metric-value">${escapeHtml(rttText)} <span class="metric-unit">ms</span></div>
-          </div>
-          <div class="metric-cell">
-            <span class="metric-label">Download Speed</span>
-            <div class="metric-value">${escapeHtml(bwText)} <span class="metric-unit">Mbps</span></div>
-          </div>
-          <div class="metric-cell">
-            <span class="metric-label">NAT Type</span>
-            <div class="metric-value" style="font-size: 16px;">${escapeHtml(natText)}</div>
-          </div>
+          ${metricCells
+            .map(
+              (cell) => `
+              <div class="metric-cell">
+                <span class="metric-label">${escapeHtml(cell.label)}</span>
+                ${cell.valueHtml}
+              </div>
+            `,
+            )
+            .join("")}
         </div>
       </div>
 
@@ -170,7 +353,7 @@ export function renderVerdictAndSchematic(
           <div class="hop-connector" aria-hidden="true"></div>
 
           <button type="button" class="hop-node" data-jump-filter="all">
-            <div class="hop-title"><span class="status-dot ${report?.edge ? "pass" : ""}"></span>Internet Edge</div>
+            <div class="hop-title"><span class="status-dot ${report?.edge || deepPresent ? "pass" : ""}"></span>Internet Edge</div>
             <div class="hop-sub">${escapeHtml(ispLabel)}</div>
           </button>
 

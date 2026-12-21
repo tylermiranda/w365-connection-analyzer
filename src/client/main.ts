@@ -57,6 +57,7 @@ import {
   type DeepScanPromptUiState,
 } from "./ui/deep-scan-modal";
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
+import { renderAllClearBanner, renderDeepScanScorecard } from "./ui/deep-scan-panel";
 import { renderVerdictAndSchematic } from "./ui/path-map";
 import { mountStatsPage } from "./ui/stats-page";
 import {
@@ -77,8 +78,9 @@ interface AppState {
   report: ScanReport | null;
   baselineReport: ScanReport | null;
   analysis: AnalysisResult | null;
-  tableFilter: "all" | "warnings" | "w365" | "citrix" | "plugins";
+  tableFilter: "all" | "deep" | "passed" | "warnings" | "w365" | "citrix" | "plugins";
   expandedCheckId: string | null;
+  deepScanJustMerged: boolean;
   turnstileSiteKey: string;
   companion: CompanionUiState;
   deepScanPrompt: DeepScanPromptUiState;
@@ -106,6 +108,7 @@ const state: AppState = {
   analysis: null,
   tableFilter: "all",
   expandedCheckId: null,
+  deepScanJustMerged: false,
   turnstileSiteKey: "",
   companion: {
     osTab: typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows",
@@ -151,6 +154,7 @@ const state: AppState = {
 let pollTimer: number | null = null;
 let toastTimer: number | null = null;
 let deepScanCopiedTimer: number | null = null;
+let mergeHighlightTimer: number | null = null;
 let clientErrorsSent = 0;
 const turnstileWidgets = new Map<string, string>();
 const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
@@ -284,6 +288,24 @@ function showToast(msg: string) {
     state.toast = null;
     render();
   }, 3200);
+}
+
+function triggerDeepScanArrival() {
+  state.deepScanJustMerged = true;
+  if (mergeHighlightTimer) window.clearTimeout(mergeHighlightTimer);
+  mergeHighlightTimer = window.setTimeout(() => {
+    state.deepScanJustMerged = false;
+    document.getElementById("deep-scan-scorecard")?.classList.remove("just-merged");
+  }, 4500);
+
+  window.requestAnimationFrame(() => {
+    const el = document.getElementById("deep-scan-scorecard");
+    if (!el) return;
+    const reduced =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  });
 }
 
 function applyTheme() {
@@ -471,12 +493,13 @@ function startSessionPolling(sessionId: string) {
         const incoming = parseImportedScanJson(data.payload);
         const merged = mergeReports(state.report, incoming);
         setReport(merged);
-        state.companion.mergedNotice = `Merged ${incoming.checks.length} deep local checks live from your script.`;
+        const passCount = incoming.checks.filter((c) => c.status === "pass").length;
+        state.companion.mergedNotice = `Merged ${incoming.checks.length} deep local checks (${passCount} passed).`;
         state.companion.session = null;
         if (state.deepScanPrompt.open) {
           closeDeepScanDialog();
         }
-        render();
+        triggerDeepScanArrival();
         showToast("Deep local script results merged live!");
 
         const { osFamily, browserFamily } = detectClientFamilies();
@@ -665,6 +688,12 @@ async function runWorkersAi() {
 }
 
 function filterChecks(checks: DiagnosticCheck[]): DiagnosticCheck[] {
+  if (state.tableFilter === "deep") {
+    return checks.filter((c) => c.origin !== "browser");
+  }
+  if (state.tableFilter === "passed") {
+    return checks.filter((c) => c.status === "pass");
+  }
   if (state.tableFilter === "warnings") {
     return checks.filter((c) => c.status === "warn" || c.status === "fail" || c.tlsInspection === "inspected");
   }
@@ -683,6 +712,38 @@ function filterChecks(checks: DiagnosticCheck[]): DiagnosticCheck[] {
     return checks.filter((c) => c.category === "client_host" || c.id.includes("-PLUGIN-"));
   }
   return checks;
+}
+
+function renderSourceBadge(origin: DiagnosticCheck["origin"]): string {
+  if (origin === "local_script") return `<span class="source-badge script">Script</span>`;
+  if (origin === "host_script") return `<span class="source-badge host">Host</span>`;
+  if (origin === "imported") return `<span class="source-badge script">Imported</span>`;
+  return `<span class="source-badge browser">Browser</span>`;
+}
+
+function renderLatencyCell(c: DiagnosticCheck, maxLatencyMs: number): string {
+  const isNonTimedCheck =
+    (c.protocol === "VDI Plugin" || c.protocol === "VDI Host" || c.protocol === "Client") &&
+    c.latencyMs === 0;
+  if (isNonTimedCheck || typeof c.latencyMs !== "number" || !Number.isFinite(c.latencyMs)) {
+    return `<span class="latency-text mono">--</span>`;
+  }
+  if (c.latencyMs <= 0) {
+    return `<span class="latency-text mono">0 ms</span>`;
+  }
+  const pct = Math.max(8, Math.min(100, Math.round((c.latencyMs / maxLatencyMs) * 100)));
+  const fillCls =
+    c.status === "fail"
+      ? "fail"
+      : c.status === "warn" || c.latencyMs > 180
+        ? "warn"
+        : "pass";
+  return `
+    <div class="latency-cell">
+      <div class="latency-track" aria-hidden="true"><div class="latency-fill ${fillCls}" style="width:${pct}%"></div></div>
+      <span class="latency-text mono">${escapeHtml(formatLatencyMs(c.latencyMs))}</span>
+    </div>
+  `;
 }
 
 function renderStatusLabel(c: DiagnosticCheck): string {
@@ -716,6 +777,15 @@ function renderTable(checks: DiagnosticCheck[]): string {
     </div>`;
   }
 
+  const maxLatencyMs = Math.max(
+    60,
+    ...visible.map((c) =>
+      typeof c.latencyMs === "number" && Number.isFinite(c.latencyMs) && c.latencyMs > 0
+        ? c.latencyMs
+        : 0,
+    ),
+  );
+
   return `
     <div class="table-scroll">
       <table class="ledger-table">
@@ -740,7 +810,10 @@ function renderTable(checks: DiagnosticCheck[]): string {
                 <tr class="ledger-row" data-expand-check="${escapeHtml(c.id)}">
                   <td>
                     <div class="check-name">${escapeHtml(c.name)}</div>
-                    <span class="check-origin">${escapeHtml(c.id)}${c.hostOnly ? " · HOST" : ""}</span>
+                    <div class="check-origin-row">
+                      <span class="check-origin">${escapeHtml(c.id)}${c.hostOnly ? " · HOST" : ""}</span>
+                      ${renderSourceBadge(c.origin)}
+                    </div>
                   </td>
                   <td class="check-target">${escapeHtml(c.target)}</td>
                   <td class="mono" style="font-size:12.5px; color:var(--muted); white-space:nowrap;">${escapeHtml(c.protocol)}</td>
@@ -751,7 +824,7 @@ function renderTable(checks: DiagnosticCheck[]): string {
                       ${escapeHtml(renderStatusLabel(c))}
                     </span>
                   </td>
-                  <td class="num mono" style="white-space:nowrap;">${escapeHtml(formatLatencyMs(c.latencyMs))}</td>
+                  <td class="num">${renderLatencyCell(c, maxLatencyMs)}</td>
                 </tr>
                 ${
                   isOpen
@@ -832,6 +905,11 @@ function render() {
 
   const checks = state.report?.checks ?? [];
   const actions = state.analysis?.priorityActions ?? [];
+  const deepCount = checks.filter((c) => c.origin !== "browser").length;
+  const passedCount = checks.filter((c) => c.status === "pass").length;
+  const warningsCount = checks.filter(
+    (c) => c.status === "warn" || c.status === "fail" || c.tlsInspection === "inspected",
+  ).length;
 
   app.innerHTML = `
     <header class="topbar">
@@ -924,6 +1002,8 @@ function render() {
 
       ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning)}
 
+      ${renderDeepScanScorecard(state.report, state.analysis, { justMerged: state.deepScanJustMerged })}
+
       <div class="main-split">
         <div>
           ${
@@ -951,7 +1031,7 @@ function render() {
                     })
                     .join("")}
                 </section>`
-              : ""
+              : renderAllClearBanner(state.report, state.analysis)
           }
 
           <section id="diagnostics-ledger" aria-label="Endpoint diagnostics">
@@ -959,7 +1039,13 @@ function render() {
               <h2 class="section-title">Endpoint Diagnostics</h2>
               <div class="filter-pills" role="group" aria-label="Filter checks">
                 <button type="button" class="filter-pill ${state.tableFilter === "all" ? "active" : ""}" data-filter="all">All (${checks.length})</button>
-                <button type="button" class="filter-pill ${state.tableFilter === "warnings" ? "active" : ""}" data-filter="warnings">Warnings</button>
+                ${
+                  deepCount > 0
+                    ? `<button type="button" class="filter-pill ${state.tableFilter === "deep" ? "active" : ""}" data-filter="deep">Deep Local (${deepCount})</button>`
+                    : ""
+                }
+                <button type="button" class="filter-pill ${state.tableFilter === "passed" ? "active" : ""}" data-filter="passed">Passed (${passedCount})</button>
+                <button type="button" class="filter-pill ${state.tableFilter === "warnings" ? "active" : ""}" data-filter="warnings">Warnings (${warningsCount})</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "w365" ? "active" : ""}" data-filter="w365">Windows 365</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "citrix" ? "active" : ""}" data-filter="citrix">Citrix</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "plugins" ? "active" : ""}" data-filter="plugins">Plugins &amp; Client</button>
@@ -1069,6 +1155,23 @@ function wireEvents() {
     }
   });
 
+  document.getElementById("btn-jump-companion")?.addEventListener("click", () => {
+    document.getElementById("companion-section")?.scrollIntoView({ behavior: "smooth" });
+    if (!state.companion.session) {
+      void mintCompanionSession();
+    }
+  });
+
+  document.getElementById("btn-jump-scorecard")?.addEventListener("click", () => {
+    document.getElementById("deep-scan-scorecard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
+  document.getElementById("btn-add-browser-probes")?.addEventListener("click", () => {
+    if (!state.isRunning) {
+      void runBrowserCheck();
+    }
+  });
+
   document.getElementById("btn-import-json")?.addEventListener("click", () => {
     document.getElementById("file-import-input")?.click();
   });
@@ -1080,7 +1183,7 @@ function wireEvents() {
       const parsed = parseImportedScanJson(JSON.parse(await file.text()));
       const merged = mergeReports(state.report, parsed);
       setReport(merged);
-      render();
+      triggerDeepScanArrival();
       showToast(`Imported ${parsed.checks.length} checks from ${file.name}.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Invalid JSON scan file.");
@@ -1256,16 +1359,16 @@ function wireEvents() {
     render();
   });
 
-  document.getElementById("btn-copy-it")?.addEventListener("click", async () => {
+  const copyItSummary = async () => {
     if (!state.report || !state.analysis) return;
     // Respect full context unless user explicitly chose redacted link/JSON
     const md = buildItMarkdownSummary(state.report, state.analysis, false);
     await navigator.clipboard.writeText(md);
     sendTelemetry({ eventType: "export_action", outcome: "copy_it" });
     showToast("Copied IT diagnostic summary (Markdown).");
-  });
+  };
 
-  document.getElementById("btn-share-link")?.addEventListener("click", async () => {
+  const copyShareLink = async () => {
     if (!state.report) return;
     const encoded = await encodeZResults(state.report, state.ai.redactAiAndShare);
     const shareUrl = `${window.location.origin}${window.location.pathname}#zresults=${encoded}`;
@@ -1276,6 +1379,22 @@ function wireEvents() {
         ? "Copied redacted share link (#zresults=)."
         : "Copied share link (#zresults=).",
     );
+  };
+
+  document.getElementById("btn-copy-it")?.addEventListener("click", () => {
+    void copyItSummary();
+  });
+
+  document.getElementById("btn-allclear-copy-it")?.addEventListener("click", () => {
+    void copyItSummary();
+  });
+
+  document.getElementById("btn-share-link")?.addEventListener("click", () => {
+    void copyShareLink();
+  });
+
+  document.getElementById("btn-allclear-share")?.addEventListener("click", () => {
+    void copyShareLink();
   });
 
   document.getElementById("btn-download-json")?.addEventListener("click", () => {

@@ -1,22 +1,12 @@
-# Todo: Post-Browser-Scan Deep Scan Prompt Modal
+# Todo: Deep Local Scan Scorecard & Passing Proof Visualizations
 
-- [x] Phase 1: Create `src/client/ui/deep-scan-modal.ts` with gating/persistence helpers (`shouldOpenDeepScanPrompt`, `isDeepScanPromptSuppressed`, `markDeepScanPromptSuppressed`) and `renderDeepScanDialogInner` featuring:
-  - Plain-English pitch explaining what browser scans cannot see (raw UDP 3478/443, SSL/TLS inspection, Path MTU, gateway RTT, local VDI clients & plugins)
-  - Honest "we get it" transparency disclaimer reassuring users nothing nefarious is happening, with a 4-point plain-English summary of exactly what the script does and never touches
-  - Inline **"Show exact script source"** toggle that fetches and displays the live `/scripts/w365check.ps1` or `/scripts/w365check.sh` file, plus its SHA-256 hash and direct GitHub source link
-  - OS tabs (`Windows .ps1` / `macOS .sh`), copyable one-liner with 15-minute live-upload token, collapsible `Download & verify first` option, live listening indicator, and a `Don't ask again after browser scans` checkbox
-- [x] Phase 2: Add modal styles (`dialog.deep-scan-dialog`, `.deep-scan-trust`, `.deep-scan-facts`, responsive rules, light/dark tokens) in `src/client/styles/main.css`
-- [x] Phase 3: Wire the `<dialog id="deep-scan-dialog">` lifecycle into `src/client/main.ts`:
-  - Auto-open after `runBrowserCheck()` finishes when eligible (no local/host script results merged yet, not suppressed, no other dialog open)
-  - Sync OS tab, source loading, command copy, session minting, and auto-close when live script results merge
-  - Keep existing right-rail Deep Local Script panel and walkthrough untouched and in sync
-- [x] Phase 4: Add unit tests in `tests/deep-scan-modal.test.ts` covering gating rules, storage error handling, OS switching, script source preview, SHA-256/GitHub links, and escaping
-- [x] Phase 5: Run `npm run typecheck`, `npm test`, `npm run build`, and verify the live post-scan modal flow (light/dark, expanded script source, copy, dismiss, "don't ask again") in a browser
+- [x] Phase 1: Generate Juice visual mockup (`gen_C_8yDpn3OPHk7l1_ErrJm09n`) matching existing emerald/zinc design system and inspect layout/styling details
+- [x] Phase 2: Add macOS script telemetry parity (Gateway RTT, Path MTU, VPN/SWG vendor detection, `L-CLIENT-CWA`) to `public/scripts/w365check.sh` and regenerate SHA-256 hashes
+- [x] Phase 3: Create `src/client/ui/deep-scan-panel.ts` (4-pillar scorecard, pass-rate bar, HostMode strip, All-Clear proof banner, browser-only upsell) and upgrade `src/client/ui/path-map.ts` (score ring, smart script-only metrics, enriched schematic)
+- [x] Phase 4: Wire live merge highlight + smooth scroll, new filter pills (`Deep Local`, `Passed`), source badges, and inline latency bars in `src/client/main.ts`, jump link in `src/client/ui/companion-panel.ts`, and light/dark responsive CSS in `src/client/styles/main.css`
+- [x] Phase 5: Expand `tests/analysis.test.ts` (scorecard, all-clear, script-only metrics, XSS regressions, `w365check.sh --dry-run-json`), run `hash:scripts`, `typecheck`, `test`, `build`, and verify screenshots in light/dark + desktop/mobile
 
 ## Review
-- **Automated checks**: `npm run typecheck`, `npm test` (4 files, 59 tests passed including 8 new modal tests), and `npm run build` all green.
-- **Browser E2E & visual QA**: Verified against live Vite dev server in Chrome (1280×860, light + dark themes):
-  - Modal auto-opens right after browser scan finishes with zero vertical clipping (`scrollHeight === clientHeight === 777`).
-  - "Show exact script" loads live `/scripts/w365check.sh` & `/scripts/w365check.ps1` inline with full SHA-256 checksum and GitHub source link, and switches live when changing OS tabs.
-  - "Don't ask again after browser scans" persists `w365check-deep-scan-prompt-v1 = "suppressed"` and prevents reopening on subsequent browser scans.
-  - Zero page errors; existing right-rail Deep Local Script panel and walkthrough remain intact and synced.
+- **Juice Design Reference**: `gen_C_8yDpn3OPHk7l1_ErrJm09n` (`w365check — Deep Local Scan Results`).
+- **Automated Verification**: `npm run hash:scripts`, `npm run typecheck`, `npm test`, and `npm run build` all green after rebasing onto `origin/main` (`d581d26`).
+- **Visual QA (Playwright against `vite preview`)**: Verified desktop light/dark all-pass states, desktop script-only warning state (zero `--` metric tiles), and 390px mobile responsive layout (`overflow=False` on all 4 captures). Caught and fixed desktop latency-column clipping and mobile `.main-split > * { min-width: 0; }`.

@@ -267,9 +267,12 @@ export function renderCompanionCard(
 
       ${
         state.mergedNotice
-          ? `<div class="session-banner">
-              <span class="status-dot pass"></span>
-              <span>${escapeHtml(state.mergedNotice)}</span>
+          ? `<div class="session-banner session-banner-merged">
+              <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                <span class="status-dot pass"></span>
+                <span>${escapeHtml(state.mergedNotice)}</span>
+              </div>
+              <button type="button" class="session-jump-btn" id="btn-jump-scorecard">Scorecard &uarr;</button>
             </div>`
           : ""
       }

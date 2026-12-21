@@ -304,12 +304,17 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
     finally:
         sock.close()
 
-os_name = f"{platform.system()} {platform.release()}"
+mac_ver = platform.mac_ver()[0] if platform.system() == "Darwin" else ""
+os_name = f"macOS {mac_ver}" if mac_ver else f"{platform.system()} {platform.release()}"
 hostname = socket.gethostname()
 win_app_ver = None
 win_app_is_mas = False
 cwa_ver = None
 proxy_configured = False
+proxy_pac_url = None
+gateway_rtt_ms = None
+path_mtu = None
+vpn_detected = []
 
 if platform.system() == "Darwin" and not dry_run:
     win_plist = "/Applications/Windows App.app/Contents/Info.plist"
@@ -318,10 +323,95 @@ if platform.system() == "Darwin" and not dry_run:
     win_app_is_mas = os.path.exists("/Applications/Windows App.app/Contents/_MASReceipt/receipt")
     cwa_ver = read_plist_version(cwa_plist)
     try:
-        sc = subprocess.check_output(["scutil", "--proxy"], stderr=subprocess.DEVNULL, text=True)
+        sc = subprocess.check_output(["scutil", "--proxy"], stderr=subprocess.DEVNULL, text=True, timeout=3)
         proxy_configured = ("HTTPEnable : 1" in sc) or ("ProxyAutoConfigEnable : 1" in sc)
+        pac_m = re.search(r"ProxyAutoConfigURLString\s*:\s*(\S+)", sc)
+        if pac_m and "ProxyAutoConfigEnable : 1" in sc:
+            proxy_pac_url = pac_m.group(1).strip()
     except Exception:
         pass
+
+def probe_local_network():
+    global gateway_rtt_ms, path_mtu, vpn_detected
+    sys_name = platform.system()
+
+    # 1. Default Gateway RTT (ICMP)
+    gw_ip = None
+    try:
+        if sys_name == "Darwin":
+            rt = subprocess.check_output(["route", "-n", "get", "default"], stderr=subprocess.DEVNULL, text=True, timeout=3)
+            m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", rt)
+            if m:
+                gw_ip = m.group(1)
+        else:
+            rt = subprocess.check_output(["ip", "route", "show", "default"], stderr=subprocess.DEVNULL, text=True, timeout=3)
+            m = re.search(r"via\s+(\d+\.\d+\.\d+\.\d+)", rt)
+            if m:
+                gw_ip = m.group(1)
+    except Exception:
+        pass
+
+    if gw_ip:
+        try:
+            ping_cmd = ["ping", "-c", "3", "-W", "1000", gw_ip] if sys_name == "Darwin" else ["ping", "-c", "3", "-W", "1", gw_ip]
+            p_out = subprocess.check_output(ping_cmd, stderr=subprocess.DEVNULL, text=True, timeout=6)
+            m = re.search(r"=\s*[\d.]+/([\d.]+)/[\d.]+", p_out)
+            if m:
+                gateway_rtt_ms = round(float(m.group(1)), 1)
+                gw_status = "pass" if gateway_rtt_ms <= 5 else ("warn" if gateway_rtt_ms <= 20 else "fail")
+                add_check("L-LOCAL-GATEWAY", "local_network", "Local Router / Gateway RTT", gw_ip, "ICMP", gw_status, gateway_rtt_ms,
+                          summary=f"Average local router ping {gateway_rtt_ms} ms.",
+                          remediation="High local gateway latency indicates Wi-Fi congestion or interference; test Ethernet or 5/6 GHz Wi-Fi.")
+        except Exception:
+            pass
+
+    # 2. Path MTU Discovery (DF bit set against 1.1.1.1)
+    for payload_size in (1472, 1440, 1400, 1372, 1280):
+        try:
+            mtu_cmd = (
+                ["ping", "-D", "-c", "1", "-W", "1200", "-s", str(payload_size), "1.1.1.1"]
+                if sys_name == "Darwin"
+                else ["ping", "-M", "do", "-c", "1", "-W", "2", "-s", str(payload_size), "1.1.1.1"]
+            )
+            res = subprocess.run(mtu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            if res.returncode == 0:
+                path_mtu = payload_size + 28
+                break
+        except Exception:
+            break
+
+    if path_mtu is not None:
+        mtu_status = "pass" if path_mtu >= 1400 else "warn"
+        add_check("L-LOCAL-MTU", "local_network", "Path MTU Discovery", "1.1.1.1 (DF bit set)", "ICMP / IP", mtu_status, None,
+                  summary=f"Unfragmented Path MTU is {path_mtu} bytes.",
+                  remediation="MTU below 1400 bytes can fragment Citrix EDT and RDP Shortpath UDP packets; verify VPN MTU clamping and Citrix EDT MTU Discovery.",
+                  soft=True)
+
+    # 3. VPN / SWG Vendor Detection (vendor names only; never collects tunnel names, usernames, or SSIDs)
+    vendor_patterns = [
+        ("Zscaler", re.compile(r"zscaler|zsatunnel|zsatray", re.I)),
+        ("GlobalProtect", re.compile(r"pangpa|pangps|globalprotect", re.I)),
+        ("Cisco Secure", re.compile(r"vpnagentd|anyconnect|cisco.*secure", re.I)),
+        ("Netskope", re.compile(r"stagent|netskope", re.I)),
+        ("Cloudflare WARP", re.compile(r"cloudflare.*warp|warp-svc", re.I)),
+        ("Tailscale", re.compile(r"tailscaled|ipnextension", re.I)),
+        ("WireGuard", re.compile(r"wireguard", re.I)),
+        ("Fortinet", re.compile(r"forticlient|fctserv", re.I)),
+        ("Pulse Secure", re.compile(r"pulsesecure|dsaccessservice", re.I)),
+    ]
+    found_vendors = []
+    try:
+        ps_out = subprocess.check_output(["ps", "-eo", "comm="], stderr=subprocess.DEVNULL, text=True, timeout=3)
+        for label, pat in vendor_patterns:
+            if pat.search(ps_out) and label not in found_vendors:
+                found_vendors.append(label)
+    except Exception:
+        pass
+    vpn_detected = found_vendors
+
+    if cwa_ver:
+        add_check("L-CLIENT-CWA", "client_host", "Citrix Workspace App Version", "Local macOS Application", "Client", "pass", 0,
+                  summary=f"Installed Citrix Workspace app version {cwa_ver} (HDX Direct on macOS requires 2411+).")
 
 def probe_macos_plugins():
     global teams_opt_ready
@@ -505,6 +595,11 @@ stun_results = []
 nat_type = "unknown"
 
 if dry_run:
+    gateway_rtt_ms = 2.4
+    path_mtu = 1500
+    vpn_detected = []
+    add_check("L-LOCAL-GATEWAY", "local_network", "Local Router / Gateway RTT", "192.168.1.1", "ICMP", "pass", 2.4, "not_applicable", None, "Dry-run synthetic check.")
+    add_check("L-LOCAL-MTU", "local_network", "Path MTU Discovery", "1.1.1.1 (DF bit set)", "ICMP / IP", "pass", None, "not_applicable", None, "Unfragmented Path MTU is 1500 bytes.", soft=True)
     add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478", "UDP 3478", "pass", 22.0, "not_applicable", None, "Dry-run synthetic check.", soft=True)
     add_check("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net:443", "UDP 443 (DTLS 1.2)", "pass", 24.0, "unverified", None, "Dry-run synthetic check.", soft=True)
     for pid, cid, pname in [
@@ -527,6 +622,7 @@ else:
     print("\nW365 & Citrix Connection Analyzer (macOS/POSIX Companion Script)")
     print("Read-only diagnostics | Zero credentials | Never collects OS username or Wi-Fi SSID\n")
 
+    probe_local_network()
     probe_macos_plugins()
 
     if profile in ("all", "w365"):
@@ -622,7 +718,11 @@ report = {
     "localClient": {
         "osName": os_name,
         "deviceHostname": hostname,
+        "gatewayRttMs": gateway_rtt_ms,
+        "pathMtu": path_mtu,
+        "vpnOrSwgDetected": vpn_detected,
         "proxyConfigured": proxy_configured,
+        "proxyPacUrl": proxy_pac_url,
         "windowsAppVersion": win_app_ver,
         "citrixWorkspaceVersion": cwa_ver,
         "teamsOptimizationReady": teams_opt_ready,

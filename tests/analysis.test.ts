@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { analyzeScanReport } from "../src/client/analysis/engine";
@@ -20,6 +20,11 @@ import {
   buildHomeOneLiner,
   renderCompanionCard,
 } from "../src/client/ui/companion-panel";
+import {
+  hasDeepLocalData,
+  renderAllClearBanner,
+  renderDeepScanScorecard,
+} from "../src/client/ui/deep-scan-panel";
 import { renderVerdictAndSchematic } from "../src/client/ui/path-map";
 import { buildAiScanSnapshot } from "../src/client/analysis/ai-snapshot";
 import { DOC_LINKS, REPO_URL } from "../src/client/config";
@@ -715,5 +720,187 @@ describe("Citrix Workspace Version Parsing (macOS SlimCore & HDX Direct)", () =>
       citrixWorkspaceVersion: "24.9.0.10",
     };
     expect(analyzeScanReport(winMinSingleDigitMonth).priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(false);
+  });
+});
+
+describe("Deep Local Scan Scorecard, All-Clear Banner & Smart Script-Only Metrics", () => {
+  it("renders all 4 passing capability pillars, segmented pass bar, and All-Clear proof banner", () => {
+    const r = sampleReport();
+    r.localClient = {
+      ...r.localClient,
+      osBuild: "26100",
+      wifiBand: "802.11ax",
+      wifiChannel: 149,
+      wifiSignalPct: 88,
+      wifiLinkMbps: 1200,
+      proxyConfigured: false,
+      plugins: {
+        zoom: {
+          enabled: true,
+          installed: true,
+          version: "6.2.10",
+          registrations: ["AVD/W365 (ZoomWVD)", "Citrix (ZoomCitrixMediaPlugin)"],
+        },
+        teams: {
+          enabled: true,
+          installed: false,
+          stagingReady: true,
+          registrations: ["Windows App v2.0.352.0"],
+        },
+      },
+    };
+    r.checks[0].tlsIssuer = "CN=Microsoft Azure RSA TLS Issuing CA 07, O=Microsoft Corporation, C=US";
+    r.checks[2].tlsIssuer = "CN=DigiCert Global G2 TLS RSA SHA256 2020 CA1, O=DigiCert Inc, C=US";
+    r.checks.push({
+      id: "L-PLUGIN-ZOOM",
+      origin: "local_script",
+      category: "client_host",
+      name: "Zoom VDI Plugin",
+      target: "ZoomVDIUniversalPlugin",
+      protocol: "VDI Plugin",
+      status: "pass",
+      latencyMs: 0,
+      tlsInspection: "not_applicable",
+      summary: "Zoom VDI Plugin detected.",
+      softCheck: true,
+    });
+
+    const analysis = analyzeScanReport(r);
+    expect(hasDeepLocalData(r)).toBe(true);
+
+    const scorecard = renderDeepScanScorecard(r, analysis, { justMerged: true });
+    expect(scorecard).toContain("Deep Local Scan Results");
+    expect(scorecard).toContain("just-merged");
+    expect(scorecard).toContain("Merged Live");
+    expect(scorecard).toContain("Windows 11 Enterprise · Build 26100");
+    expect(scorecard).toContain("4 / 4");
+    expect(scorecard).toContain("UDP Transport &amp; NAT");
+    expect(scorecard).toContain("22 ms Direct UDP");
+    expect(scorecard).toContain("26 ms DTLS 1.2");
+    expect(scorecard).toContain("stun.cloudflare.com:3478");
+    expect(scorecard).toContain("TLS &amp; Security Path");
+    expect(scorecard).toContain("Microsoft Azure RSA TLS Issuing CA 07");
+    expect(scorecard).toContain("None Detected &middot; Direct Path");
+    expect(scorecard).toContain("Direct / No Proxy");
+    expect(scorecard).toContain("Local Machine &amp; Network");
+    expect(scorecard).toContain("2.4 ms");
+    expect(scorecard).toContain("1500 B");
+    expect(scorecard).toContain("88%");
+    expect(scorecard).toContain("802.11ax · Ch 149 · 1200 Mbps · SSID omitted");
+    expect(scorecard).toContain("Installed Clients &amp; VDI Plugins");
+    expect(scorecard).toContain("HDX Direct ready");
+    expect(scorecard).toContain("v6.2.10");
+    expect(scorecard).toContain("Auto-stage ready");
+
+    const allClear = renderAllClearBanner(r, analysis);
+    expect(allClear).toContain("All 4 Checks Passed — Ready to Connect");
+    expect(allClear).toContain("Direct UDP 3478");
+    expect(allClear).toContain("Citrix EDT UDP 443");
+    expect(allClear).toContain("Zero TLS Inspection");
+    expect(allClear).toContain("Path MTU 1500 B");
+    expect(allClear).toContain("Plugins Ready");
+  });
+
+  it("renders browser-only upsell prompt when only browser checks exist and omits All-Clear when warnings exist", () => {
+    const r = sampleReport();
+    r.context.sources = ["browser"];
+    r.localClient = null;
+    r.checks = [r.checks[0]];
+    const analysis = analyzeScanReport(r);
+
+    expect(hasDeepLocalData(r)).toBe(false);
+    const upsell = renderDeepScanScorecard(r, analysis);
+    expect(upsell).toContain("deep-upsell-banner");
+    expect(upsell).toContain("Run Deep Local Script");
+    expect(renderDeepScanScorecard(null, null)).toBe("");
+
+    // Warning present suppresses All-Clear banner
+    const rWarn = sampleReport();
+    rWarn.checks[1].status = "warn";
+    rWarn.checks[1].latencyMs = null;
+    const warnAnalysis = analyzeScanReport(rWarn);
+    expect(warnAnalysis.priorityActions.length).toBeGreaterThan(0);
+    expect(renderAllClearBanner(rWarn, warnAnalysis)).toBe("");
+  });
+
+  it("renders HostMode strip cleanly and adapts top metrics on script-only runs without blank -- tiles", () => {
+    const r = sampleReport();
+    r.context.sources = ["local_script", "host_script"];
+    r.edge = null;
+    r.speed = null;
+    r.checks = r.checks.filter((c) => c.origin !== "browser");
+    r.checks.push({
+      id: "C-CTX-REG-TLS",
+      origin: "host_script",
+      category: "client_host",
+      name: "VDA Registration PoP (reg.c.nssvc.net)",
+      target: "reg.c.nssvc.net",
+      protocol: "TCP 443",
+      status: "pass",
+      latencyMs: 19,
+      tlsInspection: "direct",
+      summary: "Direct uninspected TLS 443 handshake verified.",
+      hostOnly: true,
+    });
+
+    const analysis = analyzeScanReport(r);
+    const verdictHtml = renderVerdictAndSchematic(r, analysis, false);
+    expect(verdictHtml).toContain("readiness-ring ready");
+    expect(verdictHtml).toContain("Deep Local Verified");
+    expect(verdictHtml).toContain("W365 UDP 3478");
+    expect(verdictHtml).toContain("Citrix EDT UDP 443");
+    expect(verdictHtml).not.toContain(">-- <span");
+
+    const scorecardHtml = renderDeepScanScorecard(r, analysis);
+    expect(scorecardHtml).toContain("Add Browser Speed &amp; Edge Test");
+    expect(scorecardHtml).toContain("Cloud PC / VDA Host Checks (-HostMode)");
+    expect(scorecardHtml).toContain("VDA Registration PoP (reg.c.nssvc.net)");
+  });
+
+  it("escapes untrusted HTML across all new scorecard fields", () => {
+    const r = sampleReport();
+    r.localClient = {
+      osName: "<script>alert(1)</script>",
+      osBuild: "<img src=x onerror=alert(2)>",
+      wifiBand: "<b>802.11ax</b>",
+      wifiSignalPct: 75,
+      gatewayRttMs: 3.1,
+      pathMtu: 1480,
+      vpnOrSwgDetected: ["<svg onload=alert(3)>"],
+      windowsAppVersion: "2.0\" onclick=\"alert(4)",
+      citrixWorkspaceVersion: "24.11<script>",
+      plugins: {
+        zoom: {
+          enabled: true,
+          installed: true,
+          version: "<img src=x>",
+          registrations: ["<script>xss</script>"],
+        },
+      },
+    };
+    r.checks[0].tlsIssuer = "CN=<script>evil()</script>, O=BadCA";
+    r.webrtc!.stunResults[0].server = "<iframe src=x>";
+
+    const html = renderDeepScanScorecard(r, analyzeScanReport(r));
+    expect(html).not.toContain("<script>");
+    expect(html).not.toContain("<img ");
+    expect(html).not.toContain("<iframe");
+    expect(html).not.toContain("<svg onload=");
+  });
+
+  it("emits valid localClient Gateway RTT, Path MTU, and VPN telemetry from w365check.sh --dry-run-json", () => {
+    const scriptPath = resolve(process.cwd(), "public/scripts/w365check.sh");
+    const tmpOut = resolve(process.cwd(), "w365check-results.json");
+    try {
+      const stdout = execFileSync("bash", [scriptPath, "--dry-run-json"], { encoding: "utf8" });
+      const parsed = parseImportedScanJson(JSON.parse(stdout));
+      expect(parsed.localClient?.gatewayRttMs).toBe(2.4);
+      expect(parsed.localClient?.pathMtu).toBe(1500);
+      expect(parsed.localClient?.vpnOrSwgDetected).toEqual([]);
+      expect(parsed.checks.some((c) => c.id === "L-LOCAL-GATEWAY" && c.status === "pass")).toBe(true);
+      expect(parsed.checks.some((c) => c.id === "L-LOCAL-MTU" && c.status === "pass")).toBe(true);
+    } finally {
+      if (existsSync(tmpOut)) unlinkSync(tmpOut);
+    }
   });
 });
