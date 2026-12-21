@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiScanSnapshot } from "../src/shared/types";
 import { clearAccessJwksCache, verifyCloudflareAccessJwt } from "../src/worker/access";
-import { estimateNeurons, handleAnalyze } from "../src/worker/ai";
+import {
+  estimateNeurons,
+  handleAnalyze,
+  screenAiQuestion,
+  validateAndRenderSnapshot,
+} from "../src/worker/ai";
+import { sha256Hex } from "../src/worker/sessions";
 import {
   handleEdge,
   handleHealth,
@@ -1057,6 +1063,179 @@ describe("Worker AI Guardrails, Budgets & Cache", () => {
     const body = (await res.json()) as { reason: string; fallbackPrompt: string };
     expect(body.reason).toBe("turnstile_failed");
     expect(body.fallbackPrompt).toContain("B-W365-RDWEB");
+  });
+
+  it("avoids bypass-rules prompt collision and XML-tag echo traps in qa/summary/ticket system prompts", async () => {
+    const presetQuestions = [
+      "Will Citrix HDX Direct work from here?",
+      "Which Zscaler / SWG bypass rules do I need?",
+      "Why did UDP fall back to TCP?",
+    ];
+    const snap = sampleSnapshot();
+    for (const q of presetQuestions) {
+      expect(screenAiQuestion(q, snap).allowed).toBe(true);
+    }
+
+    // Q&A prompt must not collide with "bypass rules", must treat SWG/Zscaler bypasses as in-scope,
+    // and must not mention raw XML tag names that prime Llama 3.1 8B to echo them.
+    const qaEnv = makeEnv();
+    const qaRes = await handleAnalyze(
+      new Request(`${TEST_ORIGIN}/api/analyze`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.41",
+        },
+        body: JSON.stringify({
+          mode: "qa",
+          snapshot: snap,
+          question: "Which Zscaler / SWG bypass rules do I need?",
+          turnstileToken: "valid",
+        }),
+      }),
+      qaEnv.env,
+      async () => true,
+    );
+    expect(qaRes.status).toBe(200);
+    const qaCall = qaEnv.aiRunSpy.mock.calls[0]?.[1] as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const qaSystemPrompt = qaCall.messages[0].content;
+    expect(qaSystemPrompt).not.toMatch(/ignore[^.]*bypass\s+rules/i);
+    expect(qaSystemPrompt).toMatch(/zscaler|swg/i);
+    expect(qaSystemPrompt).not.toContain("<verified_scan_data>");
+    expect(qaSystemPrompt).not.toContain("<user_question>");
+
+    // Summary and Ticket modes have no untrusted user question, so they must not carry Q&A refusal text
+    for (const [idx, mode] of (["summary", "ticket"] as const).entries()) {
+      const mEnv = makeEnv();
+      const res = await handleAnalyze(
+        new Request(`${TEST_ORIGIN}/api/analyze`, {
+          method: "POST",
+          headers: {
+            Origin: TEST_ORIGIN,
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": `198.51.100.${42 + idx}`,
+          },
+          body: JSON.stringify({
+            mode,
+            snapshot: snap,
+            turnstileToken: "valid",
+          }),
+        }),
+        mEnv.env,
+        async () => true,
+      );
+      expect(res.status).toBe(200);
+      const call = mEnv.aiRunSpy.mock.calls[0]?.[1] as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const sysPrompt = call.messages[0].content;
+      expect(sysPrompt).not.toContain("I can only answer questions about this Windows 365 and Citrix connectivity scan.");
+      expect(sysPrompt).not.toContain("<user_question>");
+      expect(sysPrompt).not.toContain("<verified_scan_data>");
+    }
+  });
+
+  it("sanitizes benign echoed delimiter tags instead of returning 503 while still rejecting tag-only output", async () => {
+    const echoEnv = makeEnv();
+    echoEnv.aiRunSpy.mockResolvedValueOnce({
+      response: "Based on <verified_scan_data>, Citrix EDT UDP 443 is reachable with 26ms latency.",
+      usage: { prompt_tokens: 300, completion_tokens: 30 },
+    });
+    const echoRes = await handleAnalyze(
+      new Request(`${TEST_ORIGIN}/api/analyze`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.45",
+        },
+        body: JSON.stringify({
+          mode: "qa",
+          snapshot: sampleSnapshot(),
+          question: "Will Citrix HDX Direct work from here?",
+          turnstileToken: "valid",
+        }),
+      }),
+      echoEnv.env,
+      async () => true,
+    );
+    expect(echoRes.status).toBe(200);
+    const echoBody = (await echoRes.json()) as { ok: boolean; content: string };
+    expect(echoBody.ok).toBe(true);
+    expect(echoBody.content).not.toMatch(/<\/?(verified_scan_data|user_question)>/i);
+    expect(echoBody.content).toContain("Citrix EDT UDP 443 is reachable");
+
+    const tagsOnlyEnv = makeEnv();
+    tagsOnlyEnv.aiRunSpy.mockResolvedValueOnce({
+      response: "<verified_scan_data>   </verified_scan_data>",
+      usage: { prompt_tokens: 300, completion_tokens: 10 },
+    });
+    const tagsOnlyRes = await handleAnalyze(
+      new Request(`${TEST_ORIGIN}/api/analyze`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.46",
+        },
+        body: JSON.stringify({
+          mode: "qa",
+          snapshot: sampleSnapshot(),
+          question: "Why did UDP fall back to TCP?",
+          turnstileToken: "valid",
+        }),
+      }),
+      tagsOnlyEnv.env,
+      async () => true,
+    );
+    expect(tagsOnlyRes.status).toBe(503);
+  });
+
+  it("versions the AI cache key so stale legacy cached refusals are bypassed", async () => {
+    const { env, mock, aiRunSpy } = makeEnv();
+    const snap = sampleSnapshot();
+    const parsed = validateAndRenderSnapshot(snap);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const question = "Which Zscaler / SWG bypass rules do I need?";
+    const legacyKey = await sha256Hex(`qa:${parsed.canonicalSummary}:${question.toLowerCase()}`);
+    const nowSec = Math.floor(Date.now() / 1000);
+    mock.aiCache.set(legacyKey, {
+      cache_key: legacyKey,
+      mode: "qa",
+      response_text: "I can only answer questions about this Windows 365 and Citrix connectivity scan.",
+      model: "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+      created_at: nowSec,
+      expires_at: nowSec + 900,
+    });
+
+    const res = await handleAnalyze(
+      new Request(`${TEST_ORIGIN}/api/analyze`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.47",
+        },
+        body: JSON.stringify({
+          mode: "qa",
+          snapshot: snap,
+          question,
+          turnstileToken: "valid",
+        }),
+      }),
+      env,
+      async () => true,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; cached: boolean; content: string };
+    expect(body.ok).toBe(true);
+    expect(body.cached).toBe(false);
+    expect(aiRunSpy).toHaveBeenCalledTimes(1);
   });
 });
 
