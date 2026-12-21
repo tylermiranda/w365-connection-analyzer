@@ -395,9 +395,10 @@ export function renderCompanionCard(
               </div>
             </li>
             <li>
-              <strong>Import the JSON back here</strong> (merges without overwriting):
-              <div style="margin-top:4px;">
+              <strong>Import or paste the JSON back here</strong> (merges without overwriting):
+              <div style="margin-top:4px; display:flex; flex-wrap:wrap; gap:6px;">
                 <button type="button" class="btn btn-secondary btn-sm" data-trigger-import>Import JSON File</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-trigger-paste>Paste JSON</button>
               </div>
             </li>
           </ol>

@@ -195,10 +195,11 @@ export function renderDeepScanDialogInner(
               </div>
             </li>
             <li>
-              <strong>Copy <code class="mono">${outFileName}</code> back here &amp; import it:</strong>
-              It merges cleanly into this exact session without overwriting your other results.
-              <div style="margin-top:6px;">
+              <strong>Import or paste <code class="mono">${outFileName}</code> back here:</strong>
+              Copy the file back (or run <code class="mono">Get-Content -Raw $env:USERPROFILE\Downloads\${outFileName} | Set-Clipboard</code>) and merge without overwriting your other results.
+              <div style="margin-top:6px; display:flex; flex-wrap:wrap; gap:8px;">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-import" data-trigger-import>Import JSON File</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-paste" data-trigger-paste>Paste JSON</button>
               </div>
             </li>
           </ol>

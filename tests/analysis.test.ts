@@ -1111,7 +1111,9 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
 
     expect(uploadLine).toBeTruthy();
     expect(manualLine).toBeTruthy();
+    expect(irmLine).toContain("-Method Post");
     expect(irmLine).toContain("-ErrorAction Stop");
+    expect(ps1).toContain("Set-Clipboard");
 
     const evalScript = `
       $Session = "0123456789abcdef01234567"

@@ -202,6 +202,7 @@ let toastTimer: number | null = null;
 let deepScanCopiedTimer: number | null = null;
 let mergeHighlightTimer: number | null = null;
 let lastUploadedReportFallback: ScanReport | null = null;
+let lastUploadedRawJson: string | null = null;
 let lastLocalOsTab: "windows" | "macos" =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows";
 let clientErrorsSent = 0;
@@ -1214,8 +1215,9 @@ function render() {
             <button type="button" class="btn btn-primary" id="btn-start-check" ${state.isRunning ? "disabled" : ""}>
               ${state.isRunning ? "Running Checks..." : "Start Connection Check"}
             </button>
-            <div style="display:flex; justify-content:center; gap:12px;">
+            <div style="display:flex; justify-content:center; flex-wrap:wrap; gap:10px;">
               <button type="button" class="btn btn-ghost" id="btn-import-json">Import JSON</button>
+              <button type="button" class="btn btn-ghost" id="btn-paste-json" data-trigger-paste>Paste JSON</button>
               ${
                 state.report
                   ? `<button type="button" class="btn btn-ghost" id="btn-save-baseline">Set as Baseline</button>`
@@ -1431,6 +1433,9 @@ function wireEvents() {
   document.querySelectorAll<HTMLButtonElement>("[data-trigger-import]").forEach((btn) => {
     btn.addEventListener("click", triggerJsonImport);
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-trigger-paste]").forEach((btn) => {
+    btn.addEventListener("click", () => openPasteJsonDialog());
+  });
 
   document.getElementById("file-import-input")?.addEventListener("change", async (e) => {
     const inputEl = e.target as HTMLInputElement;
@@ -1438,35 +1443,7 @@ function wireEvents() {
     if (!file) return;
     try {
       const parsed = parseImportedScanJson(JSON.parse(await file.text()));
-      const merged = mergeReports(state.report, parsed);
-      setReport(merged);
-      const isHostImport =
-        Boolean(parsed.hostClient) ||
-        parsed.context.sources.includes("host_script") ||
-        (parsed.checks.length > 0 && parsed.checks.every((c) => c.hostOnly || c.origin === "host_script"));
-      if (isHostImport) {
-        state.companion.hostMerged = true;
-        state.companion.hostCheckCount = parsed.checks.length;
-        state.companion.mergedNotice = state.companion.clientMerged
-          ? `Merged local (${state.companion.clientCheckCount ?? 0}) + Cloud PC / VDA host (${parsed.checks.length}) checks.`
-          : `Imported ${parsed.checks.length} Cloud PC / VDA host checks from ${file.name}.`;
-        if (state.deepScanPrompt.open) {
-          closeDeepScanDialog();
-        }
-      } else {
-        state.companion.clientMerged = true;
-        state.companion.clientCheckCount = parsed.checks.length;
-        state.companion.mergedNotice = `Imported ${parsed.checks.length} local checks from ${file.name}.`;
-        if (state.deepScanPrompt.open && !state.companion.hostMerged) {
-          state.companion.osTab = "host";
-          state.companion.sourceCode = null;
-          state.deepScanPrompt.copiedTarget = null;
-          syncDeepScanDialog(false, { resetScroll: true });
-        }
-      }
-      render();
-      triggerDeepScanArrival();
-      showToast(`Imported ${parsed.checks.length} checks from ${file.name}.`);
+      applyManualImportedReport(parsed, file.name);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Invalid JSON scan file.");
     } finally {
@@ -1946,6 +1923,10 @@ function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean 
     document.getElementById("file-import-input")?.click();
   });
 
+  dlg.querySelector("#btn-deep-scan-paste")?.addEventListener("click", () => {
+    openPasteJsonDialog();
+  });
+
   dlg.querySelector("#btn-deep-scan-toggle-source")?.addEventListener("click", () => {
     state.deepScanPrompt.showSource = !state.deepScanPrompt.showSource;
     if (
@@ -2060,6 +2041,102 @@ function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean 
   dlg.querySelector("#deep-scan-manual-cmd-text")?.addEventListener("copy", handleManualSelectionCopy);
 }
 
+function applyManualImportedReport(parsed: ScanReport, sourceLabel: string) {
+  const merged = mergeReports(state.report, parsed);
+  setReport(merged);
+  const isHostImport =
+    Boolean(parsed.hostClient) ||
+    parsed.context.sources.includes("host_script") ||
+    (parsed.checks.length > 0 &&
+      parsed.checks.every((c) => c.hostOnly || c.origin === "host_script"));
+  if (isHostImport) {
+    state.companion.hostMerged = true;
+    state.companion.hostCheckCount = parsed.checks.length;
+    state.companion.mergedNotice = state.companion.clientMerged
+      ? `Merged local (${state.companion.clientCheckCount ?? 0}) + Cloud PC / VDA host (${parsed.checks.length}) checks.`
+      : `Imported ${parsed.checks.length} Cloud PC / VDA host checks from ${sourceLabel}.`;
+    if (state.deepScanPrompt.open) {
+      closeDeepScanDialog();
+    }
+  } else {
+    state.companion.clientMerged = true;
+    state.companion.clientCheckCount = parsed.checks.length;
+    state.companion.mergedNotice = `Imported ${parsed.checks.length} local checks from ${sourceLabel}.`;
+    if (state.deepScanPrompt.open && !state.companion.hostMerged) {
+      state.companion.osTab = "host";
+      state.companion.sourceCode = null;
+      state.deepScanPrompt.copiedTarget = null;
+      syncDeepScanDialog(false, { resetScroll: true });
+    }
+  }
+  render();
+  triggerDeepScanArrival();
+  showToast(`Merged ${parsed.checks.length} checks from ${sourceLabel}.`);
+}
+
+function openPasteJsonDialog() {
+  let dlg = document.getElementById("paste-json-dialog") as HTMLDialogElement | null;
+  if (!dlg) {
+    dlg = document.createElement("dialog");
+    dlg.id = "paste-json-dialog";
+    dlg.className = "privacy-dialog deep-scan-dialog";
+    dlg.setAttribute("aria-labelledby", "paste-json-title");
+    document.body.appendChild(dlg);
+  }
+  dlg.innerHTML = `
+    <div class="deep-scan-head">
+      <div>
+        <span class="deep-scan-pill">
+          <span class="status-dot pass"></span>
+          Offline Clipboard Merge
+        </span>
+        <h3 id="paste-json-title" class="deep-scan-title">Paste JSON Scan Results</h3>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-close-paste-json">Close</button>
+    </div>
+    <p class="deep-scan-lead">
+      Paste the contents of <code class="mono">w365check-host-results.json</code> or <code class="mono">w365check-results.json</code> below. It merges cleanly into your current report without overwriting existing results.
+    </p>
+    <textarea id="paste-json-textarea" rows="8" style="width:100%; font-family:var(--font-mono); font-size:11.5px; padding:10px; border-radius:8px; border:1px solid var(--border); background:var(--well); color:var(--ink); resize:vertical;" placeholder='{"schemaVersion":"1.0","context":...}'></textarea>
+    <div id="paste-json-error" class="field-error" style="margin-top:6px; display:none;"></div>
+    <div class="deep-scan-footer" style="justify-content:flex-end;">
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-cancel-paste-json">Cancel</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btn-submit-paste-json">Merge JSON Results</button>
+    </div>
+  `;
+
+  if (!dlg.open) dlg.showModal();
+  const textarea = dlg.querySelector<HTMLTextAreaElement>("#paste-json-textarea");
+  const errEl = dlg.querySelector<HTMLDivElement>("#paste-json-error");
+  textarea?.focus();
+
+  const close = () => {
+    if (dlg?.open) dlg.close();
+  };
+  dlg.querySelector("#btn-close-paste-json")?.addEventListener("click", close);
+  dlg.querySelector("#btn-cancel-paste-json")?.addEventListener("click", close);
+  dlg.querySelector("#btn-submit-paste-json")?.addEventListener("click", () => {
+    const raw = textarea?.value.trim() ?? "";
+    if (!raw) {
+      if (errEl) {
+        errEl.textContent = "Paste the JSON contents first.";
+        errEl.style.display = "block";
+      }
+      return;
+    }
+    try {
+      const parsed = parseImportedScanJson(JSON.parse(raw));
+      close();
+      applyManualImportedReport(parsed, "pasted JSON");
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err instanceof Error ? err.message : "Invalid JSON format.";
+        errEl.style.display = "block";
+      }
+    }
+  });
+}
+
 function getOrCreateSessionUploadDialog(): HTMLDialogElement {
   let dlg = document.getElementById("session-upload-dialog") as HTMLDialogElement | null;
   if (!dlg) {
@@ -2074,6 +2151,7 @@ function getOrCreateSessionUploadDialog(): HTMLDialogElement {
 
 function openSessionUploadDialog(target: SessionUploadTarget) {
   lastUploadedReportFallback = null;
+  lastUploadedRawJson = null;
   state.sessionUpload = {
     open: true,
     target,
@@ -2083,6 +2161,7 @@ function openSessionUploadDialog(target: SessionUploadTarget) {
     uploaded: false,
     error: null,
     hasParsedFallback: false,
+    copiedJson: false,
   };
   try {
     if (window.location.hash.startsWith("#upload=")) {
@@ -2107,17 +2186,20 @@ async function handleSessionUploadFile(file: File) {
   state.sessionUpload.uploading = true;
   state.sessionUpload.fileName = file.name;
   state.sessionUpload.error = null;
+  state.sessionUpload.copiedJson = false;
   syncSessionUploadDialog(false);
 
   try {
     const rawText = await file.text();
     const parsed = parseImportedScanJson(JSON.parse(rawText));
     lastUploadedReportFallback = parsed;
+    lastUploadedRawJson = rawText;
     state.sessionUpload.hasParsedFallback = true;
     state.sessionUpload.checkCount = parsed.checks.length;
 
     const res = await fetch(`/api/sessions/${target.sessionId}?slot=${target.slot}`, {
-      method: "PUT",
+      method: "POST",
+      redirect: "error",
       headers: {
         "Content-Type": "application/json; charset=utf-8",
         "X-Write-Token": target.writeToken,
@@ -2125,28 +2207,36 @@ async function handleSessionUploadFile(file: File) {
       body: rawText,
     });
 
-    if (res.ok) {
+    const contentType = res.headers.get("content-type") ?? "";
+    if (res.ok && contentType.includes("application/json")) {
       state.sessionUpload.uploaded = true;
       state.sessionUpload.error = null;
       showToast("Uploaded to your active scan session! Return to your original tab.");
+    } else if (res.ok && !contentType.includes("application/json")) {
+      state.sessionUpload.error =
+        "A corporate proxy or Zscaler policy intercepted the upload response. Click 'Copy JSON for Local Tab' below, switch to your local browser tab, and click 'Paste JSON'—or click 'View Results Locally Here'.";
     } else if (res.status === 404) {
       state.sessionUpload.error =
-        "This 15-minute session expired or already completed. Click 'View Results Locally Here' below, or import this JSON file directly in your open browser tab via Import JSON.";
+        "This 15-minute session expired or already completed. Click 'Copy JSON for Local Tab' to paste it into your open tab, or click 'View Results Locally Here'.";
     } else if (res.status === 409) {
       state.sessionUpload.error =
-        "This slot was already uploaded for this session. Return to your original browser tab or click 'View Results Locally Here' below.";
+        "This slot was already uploaded for this session. Return to your original browser tab or click 'View Results Locally Here'.";
     } else if (res.status === 403) {
       state.sessionUpload.error =
-        "Write token was rejected for this session. Verify you copied the full URL from PowerShell, or click 'View Results Locally Here' below.";
+        "Upload was blocked (HTTP 403) — either the write token was truncated or a corporate proxy/Zscaler DLP rule blocked POST uploads. Click 'Copy JSON for Local Tab' below and use 'Paste JSON' in your local browser tab.";
     } else {
       const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
       state.sessionUpload.error =
-        errBody?.error ?? `Upload failed with HTTP ${res.status}. You can still view the file locally below.`;
+        errBody?.error ?? `Upload failed with HTTP ${res.status}. Use 'Copy JSON for Local Tab' or 'View Results Locally Here' below.`;
     }
   } catch (err) {
-    state.sessionUpload.error =
-      err instanceof Error
-        ? `Could not upload file: ${err.message}`
+    const isNetworkBlock =
+      err instanceof TypeError ||
+      (err instanceof Error && /failed to fetch|networkerror|load failed|redirect/i.test(err.message));
+    state.sessionUpload.error = isNetworkBlock
+      ? "Your corporate proxy or Zscaler DLP policy blocked the upload request from this machine. Click 'Copy JSON for Local Tab' below, switch to your local browser tab, and click 'Paste JSON' (or click 'View Results Locally Here')."
+      : err instanceof Error
+        ? `Could not parse or upload file: ${err.message}`
         : "Invalid JSON file or network error during upload.";
   } finally {
     state.sessionUpload.uploading = false;
@@ -2170,6 +2260,18 @@ function syncSessionUploadDialog(ensureOpen: boolean) {
   dlg.querySelector("#btn-close-session-upload")?.addEventListener("click", closeSessionUploadDialog);
   dlg.querySelector("#btn-session-upload-cancel")?.addEventListener("click", closeSessionUploadDialog);
   dlg.querySelector("#btn-session-upload-done")?.addEventListener("click", closeSessionUploadDialog);
+
+  dlg.querySelector("#btn-session-upload-copy-json")?.addEventListener("click", async () => {
+    if (!lastUploadedRawJson) return;
+    try {
+      await navigator.clipboard.writeText(lastUploadedRawJson);
+      state.sessionUpload.copiedJson = true;
+      syncSessionUploadDialog(false);
+      showToast("Copied JSON! Switch to your local browser tab and click Paste JSON.");
+    } catch {
+      showToast("Clipboard access blocked. Copy the JSON file contents manually.");
+    }
+  });
 
   dlg.querySelector("#btn-session-upload-view-here")?.addEventListener("click", () => {
     if (!lastUploadedReportFallback) return;

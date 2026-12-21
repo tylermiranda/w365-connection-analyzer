@@ -13,6 +13,7 @@ export interface SessionUploadUiState {
   uploaded: boolean;
   error: string | null;
   hasParsedFallback: boolean;
+  copiedJson?: boolean;
 }
 
 const SAFE_SESSION_ID_RE = /^[a-f0-9]{16,64}$/i;
@@ -118,7 +119,10 @@ export function renderSessionUploadDialogInner(state: SessionUploadUiState): str
           <div class="deep-scan-footer" style="justify-content:flex-end;">
             ${
               state.hasParsedFallback
-                ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-session-upload-view-here">View Results Locally Here</button>`
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-session-upload-copy-json">${
+                    state.copiedJson ? "Copied JSON!" : "Copy JSON for Local Tab"
+                  }</button>
+                   <button type="button" class="btn btn-secondary btn-sm" id="btn-session-upload-view-here">View Results Locally Here</button>`
                 : ""
             }
             <button type="button" class="btn btn-ghost btn-sm" id="btn-session-upload-cancel">Cancel</button>

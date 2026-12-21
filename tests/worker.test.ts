@@ -619,10 +619,10 @@ describe("Worker D1 Ephemeral Sessions", () => {
     );
     expect(dupClientRes.status).toBe(409);
 
-    // Same sessionId & writeToken succeeds for Cloud PC / VDA host slot
+    // Same sessionId & writeToken succeeds for Cloud PC / VDA host slot (supports POST as well as PUT for corporate proxies)
     const hostUploadRes = await handleUploadSession(
       new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=host`, {
-        method: "PUT",
+        method: "POST",
         headers: { "X-Write-Token": writeToken },
         body: JSON.stringify({
           schemaVersion: "1.0",

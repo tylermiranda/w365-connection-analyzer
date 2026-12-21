@@ -946,7 +946,7 @@ if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
   UPLOAD_URL="https://w365check.tylermiranda.com/api/sessions/${SESSION}?slot=client"
   MANUAL_SESSION_URL="https://w365check.tylermiranda.com/#upload=${SESSION}&token=${TOKEN}&slot=client"
   echo "Uploading ephemeral results (15-min TTL) to ${UPLOAD_URL} ..."
-  if curl -fsS --proto =https --globoff --max-redirs 0 -X PUT \
+  if curl -fsS --proto =https --globoff --max-redirs 0 -X POST \
     -H "Content-Type: application/json; charset=utf-8" \
     -H "X-Write-Token: ${TOKEN}" \
     --data-binary "@${OUT_FILE}" -- "$UPLOAD_URL" >/dev/null; then

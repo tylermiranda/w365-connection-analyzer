@@ -45,7 +45,7 @@ export default {
     const sessionMatch = pathname.match(/^\/api\/sessions\/([a-f0-9]+)$/i);
     if (sessionMatch) {
       const sessionId = sessionMatch[1];
-      if (request.method === "PUT") {
+      if (request.method === "PUT" || request.method === "POST") {
         return handleUploadSession(request, env, sessionId);
       }
       if (request.method === "GET") {

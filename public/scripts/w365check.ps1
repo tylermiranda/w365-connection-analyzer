@@ -1578,7 +1578,7 @@ if (-not $NoUpload -and $hasSessionCreds) {
   $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/${Session}?slot=${slot}"
   Write-Host "Uploading ephemeral $slot results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
   try {
-    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Post -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
     if ($resp -and $resp.ok) {
       Write-Host "Uploaded ($slot)! Check your open browser tab to view the merged report." -ForegroundColor Green
       exit 0
@@ -1586,14 +1586,18 @@ if (-not $NoUpload -and $hasSessionCreds) {
     throw "Upload endpoint returned an unexpected response."
   } catch {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
-    Write-Host "Corporate firewalls or proxies may block PowerShell uploads to w365check.tylermiranda.com." -ForegroundColor Yellow
+    Write-Host "Corporate firewalls, Zscaler, or proxies may block uploads to w365check.tylermiranda.com." -ForegroundColor Yellow
     Write-Host ""
-    Write-Host "Option 1 - Upload directly into your active scan session (with all browser checks):" -ForegroundColor Cyan
-    Write-Host "  Open this URL in any browser that can reach the site and drop/select $outFile :" -ForegroundColor White
+    Write-Host "Option 1 - Upload into your active scan session via browser:" -ForegroundColor Cyan
+    Write-Host "  Open this URL in any browser that can upload to the site and drop/select $outFile :" -ForegroundColor White
     Write-Host "  $manualSessionUrl" -ForegroundColor Green
     Write-Host ""
-    Write-Host "Option 2 - Import locally into your open browser tab:" -ForegroundColor Cyan
-    Write-Host "  Copy $outFile to the device running your browser tab and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor White
+    Write-Host "Option 2 - Copy JSON to clipboard & paste into your open browser tab (works even if all uploads are blocked):" -ForegroundColor Cyan
+    Write-Host "  Run:  Get-Content -Raw `"$outFile`" | Set-Clipboard" -ForegroundColor Green
+    Write-Host "  Then click 'Paste JSON' in your open browser tab at https://w365check.tylermiranda.com" -ForegroundColor White
+    Write-Host ""
+    Write-Host "Option 3 - Import file directly:" -ForegroundColor Cyan
+    Write-Host "  Copy $outFile to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor White
   }
 } else {
   if ($manualSessionUrl) {
