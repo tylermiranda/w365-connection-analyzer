@@ -138,6 +138,10 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain(SCRIPT_HASHES.ps1.slice(0, 8));
     expect(html).toContain(`${REPO_URL}/blob/main/public/scripts/w365check.ps1`);
     expect(html).toContain("-NoUpload");
+    expect(html).toContain("-Session");
+    expect(html).toContain("-Token");
+    expect(html).toContain("random temporary mailbox ID");
+    expect(html).toContain("one-time write key");
     expect(html).toContain("Paste into PowerShell (15-min live token included)");
     expect(html).toContain("0123456789abcdef0123456789abcdef");
     expect(html).toContain('id="deep-scan-dont-ask"');
@@ -157,6 +161,8 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain(SCRIPT_HASHES.sh.slice(0, 8));
     expect(html).toContain(`${REPO_URL}/blob/main/public/scripts/w365check.sh`);
     expect(html).toContain("--no-upload");
+    expect(html).toContain("--session");
+    expect(html).toContain("--token");
     expect(html).toContain("Paste into Terminal");
     expect(html).toContain("--workspace-fqdn company.cloud.com");
   });

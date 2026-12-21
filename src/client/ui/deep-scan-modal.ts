@@ -89,6 +89,8 @@ export function renderDeepScanDialogInner(
   const scriptPath = isWindows ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
   const githubScriptUrl = `${REPO_URL}/blob/main/public/scripts/${fileName}`;
   const shellName = isWindows ? "PowerShell" : "Terminal";
+  const sessionFlag = isWindows ? "-Session" : "--session";
+  const tokenFlag = isWindows ? "-Token" : "--token";
   const offlineFlag = isWindows ? "-NoUpload" : "--no-upload";
 
   const oneLiner = buildHomeOneLiner(
@@ -139,7 +141,7 @@ export function renderDeepScanDialogInner(
         <li><strong>Read-only network probes:</strong> Tests UDP 3478 &amp; 443, checks TLS certificate issuers for SSL inspection, and measures Path MTU and local gateway latency.</li>
         <li><strong>Local VDI version checks:</strong> Reads installed versions of Windows App, Citrix Workspace, and your selected VDI plugins without modifying anything.</li>
         <li><strong>No admin, no credentials, no installs:</strong> Runs as a standard user and never reads passwords, OS usernames, or Wi-Fi SSID names.</li>
-        <li><strong>Optional live merge:</strong> Saves <code class="mono">w365check-results.json</code> locally and uploads it via a 15-minute one-time token that deletes immediately after merging (or pass <code class="mono">${offlineFlag}</code> to keep it offline).</li>
+        <li><strong>Optional live merge:</strong> Saves <code class="mono">w365check-results.json</code> locally and sends it back to this browser tab (or pass <code class="mono">${offlineFlag}</code> to keep it offline and import manually).</li>
       </ul>
 
       <div class="deep-scan-inspect-row">
@@ -175,12 +177,17 @@ export function renderDeepScanDialogInner(
         </span>
       </div>
 
-      <div class="cmd-box" style="margin-bottom:10px;">
+      <div class="cmd-box" style="margin-bottom:8px;">
         <code class="cmd-code" id="deep-scan-cmd-text">${escapeHtml(oneLiner)}</code>
         <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-copy">
           ${promptState.copiedTarget === "one-liner" ? "Copied!" : "Copy Command"}
         </button>
       </div>
+
+      <p class="deep-scan-token-note">
+        <strong>What are <code class="mono">${sessionFlag}</code> &amp; <code class="mono">${tokenFlag}</code>?</strong>
+        <code class="mono">${sessionFlag}</code> is a random temporary mailbox ID for this browser tab, and <code class="mono">${tokenFlag}</code> is a one-time write key so only your script can post results to it. Neither identifies you or your device; both expire in 15 minutes and delete as soon as your results merge.
+      </p>
 
       ${
         companion.polling
