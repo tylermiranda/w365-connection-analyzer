@@ -984,9 +984,6 @@ function render() {
             <button type="button" class="btn btn-primary" id="btn-start-check" ${state.isRunning ? "disabled" : ""}>
               ${state.isRunning ? "Running Checks..." : "Start Connection Check"}
             </button>
-            <button type="button" class="btn btn-secondary" id="btn-focus-companion">
-              Run Deep Local Script (.ps1 / .sh)
-            </button>
             <div style="display:flex; justify-content:center; gap:12px;">
               <button type="button" class="btn btn-ghost" id="btn-import-json">Import JSON</button>
               ${
@@ -1148,13 +1145,6 @@ function wireEvents() {
     void runBrowserCheck();
   });
 
-  document.getElementById("btn-focus-companion")?.addEventListener("click", () => {
-    document.getElementById("companion-section")?.scrollIntoView({ behavior: "smooth" });
-    if (!state.companion.session) {
-      void mintCompanionSession();
-    }
-  });
-
   document.getElementById("btn-jump-companion")?.addEventListener("click", () => {
     document.getElementById("companion-section")?.scrollIntoView({ behavior: "smooth" });
     if (!state.companion.session) {
@@ -1171,7 +1161,6 @@ function wireEvents() {
       void runBrowserCheck();
     }
   });
-
   document.getElementById("btn-import-json")?.addEventListener("click", () => {
     document.getElementById("file-import-input")?.click();
   });
