@@ -13,6 +13,9 @@ export interface WorkerEnv {
   AI_RATE_LIMIT_PER_DAY?: string;
   AI_COOLDOWN_SECONDS?: string;
   SESSION_TTL_SECONDS?: string;
+  MAX_ACTIVE_SESSIONS?: string;
+  SESSION_CREATE_RATE_LIMIT_PER_HOUR?: string;
+  SESSION_UPLOAD_RATE_LIMIT_PER_HOUR?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
   IP_HASH_SALT?: string;
@@ -31,6 +34,116 @@ export function timingSafeEqual(a: string, b: string): boolean {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+const IPV4_EXACT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+/**
+ * Normalizes a client IP for rate-limit bucketing:
+ * - IPv4 and IPv4-mapped IPv6 (::ffff:a.b.c.d) resolve to canonical IPv4.
+ * - IPv6 addresses collapse to their canonical /64 network prefix so rotating
+ *   interface identifiers within a /64 cannot bypass per-network rate limits.
+ */
+export function normalizeRateLimitIp(rawIp: string | null | undefined): string {
+  const trimmed = (rawIp ?? "").trim().replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
+  if (!trimmed) return "local";
+
+  if (IPV4_EXACT_RE.test(trimmed)) return trimmed;
+
+  const mappedMatch = trimmed.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mappedMatch && IPV4_EXACT_RE.test(mappedMatch[1])) {
+    return mappedMatch[1];
+  }
+
+  if (!trimmed.includes(":")) return trimmed;
+
+  // Expand IPv6 shorthand (::) and optional trailing embedded IPv4 into 8 16-bit groups
+  const halves = trimmed.split("::");
+  if (halves.length > 2) return trimmed;
+
+  const parseGroups = (part: string): string[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (i === tokens.length - 1 && tok.includes(".") && IPV4_EXACT_RE.test(tok)) {
+        const octets = tok.split(".").map((n) => Number.parseInt(n, 10));
+        out.push(((octets[0] << 8) | octets[1]).toString(16).padStart(4, "0"));
+        out.push(((octets[2] << 8) | octets[3]).toString(16).padStart(4, "0"));
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(tok.padStart(4, "0"));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+
+  const left = parseGroups(halves[0]);
+  const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+  if (!left || !right) return trimmed;
+
+  let full: string[];
+  if (halves.length === 1) {
+    if (left.length !== 8) return trimmed;
+    full = left;
+  } else {
+    const missing = 8 - (left.length + right.length);
+    if (missing < 0) return trimmed;
+    full = [...left, ...Array<string>(missing).fill("0000"), ...right];
+  }
+
+  return `${full.slice(0, 4).join(":")}::/64`;
+}
+
+export function hasJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("Content-Type") ?? "";
+  const mime = raw.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mime === "application/json" || mime.endsWith("+json");
+}
+
+export async function readRequestTextBounded(
+  request: Request,
+  maxBytes: number,
+  tooLargeMessage: string,
+): Promise<{ ok: true; text: string } | { ok: false; status: 413; error: string }> {
+  const contentLength = Number.parseInt(request.headers.get("Content-Length") ?? "", 10);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false, status: 413, error: tooLargeMessage };
+  }
+
+  if (!request.body) {
+    return { ok: true, text: "" };
+  }
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413, error: tooLargeMessage };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
 }
 
 export function isLocalhostOrigin(origin: string): boolean {

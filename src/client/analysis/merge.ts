@@ -1,13 +1,262 @@
-import type {
-  AnalysisResult,
-  CheckCategory,
-  CheckOrigin,
-  CheckStatus,
-  DiagnosticCheck,
-  ScanReport,
-  TlsInspectionStatus,
+import {
+  ALL_PLUGIN_CHECKS,
+  type AnalysisResult,
+  type CheckCategory,
+  type CheckOrigin,
+  type CheckStatus,
+  type DiagnosticCheck,
+  type EdgeInfo,
+  type LocalClientTelemetry,
+  type NatType,
+  type PluginCheckId,
+  type PluginDetectionInfo,
+  type ProtocolProfile,
+  type ScanReport,
+  type SpeedTelemetry,
+  type TlsInspectionStatus,
+  type WebRtcNatTelemetry,
 } from "../../shared/types";
-import { sanitizeReportForExport } from "./redact";
+import { analyzeScanReport } from "./engine";
+import { sanitizeReportForExport, scrubFreeText } from "./redact";
+
+const ALLOWED_PROFILES = new Set<ProtocolProfile>(["all", "w365", "citrix"]);
+const ALLOWED_ORIGINS = new Set<CheckOrigin>(["browser", "local_script", "host_script", "imported"]);
+const ALLOWED_CATEGORIES = new Set<CheckCategory>([
+  "local_network",
+  "w365_native",
+  "citrix_gateway",
+  "citrix_hdx_direct",
+  "citrix_custom",
+  "client_host",
+]);
+const ALLOWED_STATUSES = new Set<CheckStatus>(["pass", "warn", "fail", "info", "skipped"]);
+const ALLOWED_TLS = new Set<TlsInspectionStatus>([
+  "direct",
+  "inspected",
+  "unverified",
+  "not_applicable",
+]);
+const ALLOWED_NAT = new Set<NatType>([
+  "endpoint_independent",
+  "symmetric",
+  "host_only",
+  "blocked",
+  "unknown",
+]);
+const ALLOWED_PLUGINS = new Set<PluginCheckId>(ALL_PLUGIN_CHECKS);
+const ALLOWED_DOC_HOSTS = new Set([
+  "learn.microsoft.com",
+  "docs.citrix.com",
+  "support.zoom.com",
+  "help.webex.com",
+  "support.controlup.com",
+  "www.cloudflare.com",
+]);
+
+const MAX_IMPORTED_CHECKS = 200;
+const MAX_ZRESULTS_ENCODED_CHARS = 131_072; // 128 KB
+const MAX_ZRESULTS_DECOMPRESSED_BYTES = 524_288; // 512 KB
+
+export function sanitizeDocUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    if (!ALLOWED_DOC_HOSTS.has(parsed.hostname.toLowerCase())) return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function optStr(value: unknown, maxLen = 512): string | undefined {
+  return typeof value === "string" ? value.slice(0, maxLen) : undefined;
+}
+
+function strOrNull(value: unknown, maxLen = 512): string | null {
+  return typeof value === "string" ? value.slice(0, maxLen) : null;
+}
+
+function strOrDefault(value: unknown, fallback: string, maxLen = 512): string {
+  return typeof value === "string" ? value.slice(0, maxLen) : fallback;
+}
+
+function strArray(value: unknown, maxItems = 32, maxLen = 256): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .filter((v): v is string => typeof v === "string")
+    .slice(0, maxItems)
+    .map((v) => v.slice(0, maxLen));
+}
+
+function normalizeEdge(raw: unknown): EdgeInfo | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const e = raw as Record<string, unknown>;
+  return {
+    ip: strOrDefault(e.ip, "", 128),
+    asn: finiteOrNull(e.asn),
+    asOrganization: strOrNull(e.asOrganization, 128),
+    colo: strOrNull(e.colo, 16),
+    city: strOrNull(e.city, 128),
+    region: strOrNull(e.region, 128),
+    country: strOrNull(e.country, 16),
+    tlsVersion: strOrNull(e.tlsVersion, 32),
+    httpProtocol: strOrNull(e.httpProtocol, 32),
+  };
+}
+
+function normalizeSpeed(raw: unknown): SpeedTelemetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  const samplesMs = Array.isArray(s.samplesMs)
+    ? s.samplesMs
+        .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+        .slice(0, 64)
+    : [];
+  return {
+    downloadMbps: finiteOrNull(s.downloadMbps),
+    edgeRttMs: finiteOrNull(s.edgeRttMs),
+    jitterMs: finiteOrNull(s.jitterMs),
+    samplesMs,
+    periodicSpikesDetected: s.periodicSpikesDetected === true,
+    maxSpikeMs: finiteOrNull(s.maxSpikeMs),
+  };
+}
+
+function normalizeWebRtc(raw: unknown): WebRtcNatTelemetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const w = raw as Record<string, unknown>;
+  const natType: NatType =
+    typeof w.natType === "string" && ALLOWED_NAT.has(w.natType as NatType)
+      ? (w.natType as NatType)
+      : "unknown";
+  const reflexiveIps = strArray(w.reflexiveIps, 16, 128) ?? [];
+  const stunResults = Array.isArray(w.stunResults)
+    ? w.stunResults
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item))
+        .slice(0, 16)
+        .map((item) => ({
+          server: strOrDefault(item.server, "stun", 128),
+          reachable: item.reachable === true,
+          rttMs: finiteOrNull(item.rttMs),
+          ...(item.mappedAddress !== undefined ? { mappedAddress: strOrNull(item.mappedAddress, 128) } : {}),
+          ...(typeof item.note === "string" ? { note: item.note.slice(0, 256) } : {}),
+        }))
+    : [];
+  return {
+    natType,
+    reflexiveIps,
+    hasIpv4: w.hasIpv4 === true,
+    hasIpv6: w.hasIpv6 === true,
+    stunResults,
+  };
+}
+
+function normalizeLocalClient(raw: unknown): LocalClientTelemetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const lc = raw as Record<string, unknown>;
+  let plugins: Partial<Record<PluginCheckId, PluginDetectionInfo>> | undefined;
+  if (lc.plugins && typeof lc.plugins === "object" && !Array.isArray(lc.plugins)) {
+    const out: Partial<Record<PluginCheckId, PluginDetectionInfo>> = {};
+    for (const [k, v] of Object.entries(lc.plugins as Record<string, unknown>)) {
+      if (!ALLOWED_PLUGINS.has(k as PluginCheckId)) continue;
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      const p = v as Record<string, unknown>;
+      out[k as PluginCheckId] = {
+        enabled: p.enabled === true,
+        installed: p.installed === true,
+        ...(p.version !== undefined ? { version: strOrNull(p.version, 64) } : {}),
+        ...(strArray(p.registrations, 16, 128) ? { registrations: strArray(p.registrations, 16, 128) } : {}),
+        ...(typeof p.stagingReady === "boolean" || p.stagingReady === null ? { stagingReady: p.stagingReady } : {}),
+        ...(typeof p.hostReady === "boolean" || p.hostReady === null ? { hostReady: p.hostReady } : {}),
+        ...(typeof p.detail === "string" ? { detail: p.detail.slice(0, 512) } : {}),
+      };
+    }
+    if (Object.keys(out).length > 0) plugins = out;
+  }
+
+  return {
+    ...(optStr(lc.osName, 128) !== undefined ? { osName: optStr(lc.osName, 128) } : {}),
+    ...(optStr(lc.osBuild, 64) !== undefined ? { osBuild: optStr(lc.osBuild, 64) } : {}),
+    ...(optStr(lc.deviceHostname, 128) !== undefined ? { deviceHostname: optStr(lc.deviceHostname, 128) } : {}),
+    ...(lc.wifiBand !== undefined ? { wifiBand: strOrNull(lc.wifiBand, 64) } : {}),
+    ...(lc.wifiChannel !== undefined ? { wifiChannel: finiteOrNull(lc.wifiChannel) } : {}),
+    ...(lc.wifiSignalPct !== undefined ? { wifiSignalPct: finiteOrNull(lc.wifiSignalPct) } : {}),
+    ...(lc.wifiLinkMbps !== undefined ? { wifiLinkMbps: finiteOrNull(lc.wifiLinkMbps) } : {}),
+    ...(lc.gatewayRttMs !== undefined ? { gatewayRttMs: finiteOrNull(lc.gatewayRttMs) } : {}),
+    ...(lc.pathMtu !== undefined ? { pathMtu: finiteOrNull(lc.pathMtu) } : {}),
+    ...(strArray(lc.vpnOrSwgDetected, 16, 64) ? { vpnOrSwgDetected: strArray(lc.vpnOrSwgDetected, 16, 64) } : {}),
+    ...(typeof lc.proxyConfigured === "boolean" ? { proxyConfigured: lc.proxyConfigured } : {}),
+    ...(lc.proxyPacUrl !== undefined ? { proxyPacUrl: strOrNull(lc.proxyPacUrl, 512) } : {}),
+    ...(strArray(lc.dnsServers, 16, 128) ? { dnsServers: strArray(lc.dnsServers, 16, 128) } : {}),
+    ...(lc.windowsAppVersion !== undefined ? { windowsAppVersion: strOrNull(lc.windowsAppVersion, 64) } : {}),
+    ...(lc.citrixWorkspaceVersion !== undefined
+      ? { citrixWorkspaceVersion: strOrNull(lc.citrixWorkspaceVersion, 64) }
+      : {}),
+    ...(typeof lc.teamsOptimizationReady === "boolean" || lc.teamsOptimizationReady === null
+      ? { teamsOptimizationReady: lc.teamsOptimizationReady }
+      : {}),
+    ...(plugins ? { plugins } : {}),
+    ...(typeof lc.hostMode === "boolean" ? { hostMode: lc.hostMode } : {}),
+    ...(lc.vdaVersion !== undefined ? { vdaVersion: strOrNull(lc.vdaVersion, 64) } : {}),
+    ...(typeof lc.rendezvousV2Enabled === "boolean" || lc.rendezvousV2Enabled === null
+      ? { rendezvousV2Enabled: lc.rendezvousV2Enabled }
+      : {}),
+    ...(typeof lc.hdxDirectFirewallReady === "boolean" || lc.hdxDirectFirewallReady === null
+      ? { hdxDirectFirewallReady: lc.hdxDirectFirewallReady }
+      : {}),
+  };
+}
+
+function normalizeCheck(raw: unknown, idx: number): DiagnosticCheck | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  const id = strOrDefault(c.id, `L-IMPORT-${idx + 1}`, 64);
+  const target = strOrDefault(c.target, "Local", 256);
+  const origin: CheckOrigin =
+    typeof c.origin === "string" && ALLOWED_ORIGINS.has(c.origin as CheckOrigin)
+      ? (c.origin as CheckOrigin)
+      : "imported";
+  const category: CheckCategory =
+    typeof c.category === "string" && ALLOWED_CATEGORIES.has(c.category as CheckCategory)
+      ? (c.category as CheckCategory)
+      : inferCategoryFromTarget(id, target);
+  const status: CheckStatus =
+    typeof c.status === "string" && ALLOWED_STATUSES.has(c.status as CheckStatus)
+      ? (c.status as CheckStatus)
+      : "info";
+  const tlsInspection: TlsInspectionStatus =
+    typeof c.tlsInspection === "string" && ALLOWED_TLS.has(c.tlsInspection as TlsInspectionStatus)
+      ? (c.tlsInspection as TlsInspectionStatus)
+      : "unverified";
+  const safeDocUrl = sanitizeDocUrl(c.docUrl);
+
+  return {
+    id,
+    origin,
+    category,
+    name: strOrDefault(c.name, id, 160),
+    target,
+    protocol: strOrDefault(c.protocol, "TCP 443", 64),
+    status,
+    latencyMs: finiteOrNull(c.latencyMs),
+    tlsInspection,
+    ...(c.tlsIssuer !== undefined ? { tlsIssuer: strOrNull(c.tlsIssuer, 256) } : {}),
+    summary: strOrDefault(c.summary, "", 1024),
+    ...(optStr(c.detail, 1024) !== undefined ? { detail: optStr(c.detail, 1024) } : {}),
+    ...(optStr(c.remediation, 1024) !== undefined ? { remediation: optStr(c.remediation, 1024) } : {}),
+    ...(safeDocUrl ? { docUrl: safeDocUrl } : {}),
+    ...(typeof c.softCheck === "boolean" ? { softCheck: c.softCheck } : {}),
+    ...(typeof c.hostOnly === "boolean" ? { hostOnly: c.hostOnly } : {}),
+  };
+}
 
 /**
  * Merges an incoming report (e.g. from the static local PS1/Bash script or imported JSON)
@@ -95,9 +344,51 @@ export function parseImportedScanJson(raw: unknown): ScanReport {
 
   const obj = raw as Record<string, unknown>;
 
-  // Native w365check v1.0 schema
-  if (obj.schemaVersion === "1.0" && Array.isArray(obj.checks) && obj.context) {
-    return sanitizeReportForExport(obj as unknown as ScanReport, false);
+  // Native w365check v1.0 schema — validate and normalize all fields strictly
+  if (obj.schemaVersion === "1.0" && Array.isArray(obj.checks) && obj.context && typeof obj.context === "object" && !Array.isArray(obj.context)) {
+    const rawCtx = obj.context as Record<string, unknown>;
+    const now = new Date().toISOString();
+    const profile: ProtocolProfile =
+      typeof rawCtx.profile === "string" && ALLOWED_PROFILES.has(rawCtx.profile as ProtocolProfile)
+        ? (rawCtx.profile as ProtocolProfile)
+        : "all";
+    const sourcesRaw = Array.isArray(rawCtx.sources)
+      ? rawCtx.sources.filter((s): s is CheckOrigin => typeof s === "string" && ALLOWED_ORIGINS.has(s as CheckOrigin))
+      : [];
+    const sources: CheckOrigin[] = sourcesRaw.length > 0 ? Array.from(new Set(sourcesRaw)) : ["imported"];
+    const enabledPlugins = Array.isArray(rawCtx.enabledPlugins)
+      ? rawCtx.enabledPlugins.filter(
+          (p): p is PluginCheckId => typeof p === "string" && ALLOWED_PLUGINS.has(p as PluginCheckId),
+        )
+      : undefined;
+
+    const checks: DiagnosticCheck[] = [];
+    for (let i = 0; i < Math.min(obj.checks.length, MAX_IMPORTED_CHECKS); i++) {
+      const normalized = normalizeCheck(obj.checks[i], i);
+      if (normalized) checks.push(normalized);
+    }
+
+    const normalizedReport: ScanReport = {
+      schemaVersion: "1.0",
+      context: {
+        profile,
+        ...(enabledPlugins ? { enabledPlugins } : {}),
+        ...(optStr(rawCtx.workspaceFqdn, 253) ? { workspaceFqdn: optStr(rawCtx.workspaceFqdn, 253) } : {}),
+        ...(optStr(rawCtx.netscalerFqdn, 253) ? { netscalerFqdn: optStr(rawCtx.netscalerFqdn, 253) } : {}),
+        startedAt: strOrDefault(rawCtx.startedAt, now, 64),
+        completedAt: strOrDefault(rawCtx.completedAt, now, 64),
+        ...(optStr(rawCtx.browserUserAgent, 256) ? { browserUserAgent: optStr(rawCtx.browserUserAgent, 256) } : {}),
+        ...(optStr(rawCtx.screenInfo, 64) ? { screenInfo: optStr(rawCtx.screenInfo, 64) } : {}),
+        sources,
+      },
+      edge: normalizeEdge(obj.edge),
+      speed: normalizeSpeed(obj.speed),
+      webrtc: normalizeWebRtc(obj.webrtc),
+      localClient: normalizeLocalClient(obj.localClient),
+      checks,
+    };
+
+    return sanitizeReportForExport(normalizedReport, false);
   }
 
   // Paul Collinge W365ScanResults.json compatibility mapper
@@ -187,8 +478,8 @@ export function compareReports(baseline: ScanReport, current: ScanReport): Compa
     const c = currMap.get(id);
     const beforeStatus = b?.status ?? "missing";
     const afterStatus = c?.status ?? "missing";
-    const beforeMs = b?.latencyMs ?? null;
-    const afterMs = c?.latencyMs ?? null;
+    const beforeMs = finiteOrNull(b?.latencyMs);
+    const afterMs = finiteOrNull(c?.latencyMs);
     const deltaMs =
       beforeMs !== null && afterMs !== null ? Math.round((afterMs - beforeMs) * 10) / 10 : null;
 
@@ -237,17 +528,30 @@ function base64UrlToBytes(b64url: string): Uint8Array {
 async function streamTransform(
   input: Uint8Array,
   stream: { writable: WritableStream<BufferSource>; readable: ReadableStream<Uint8Array> },
+  maxOutputBytes?: number,
 ): Promise<Uint8Array> {
   const writer = stream.writable.getWriter();
-  const writePromise = writer.write(input as BufferSource).then(() => writer.close());
+  const writePromise = writer
+    .write(input as BufferSource)
+    .then(() => writer.close())
+    .catch(() => {});
   const reader = stream.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (maxOutputBytes !== undefined && total > maxOutputBytes) {
+        await reader.cancel().catch(() => {});
+        await writer.abort().catch(() => {});
+        throw new Error("Shared report exceeds maximum allowed decompressed size.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
   await writePromise;
   const out = new Uint8Array(total);
@@ -272,6 +576,9 @@ export async function encodeZResults(report: ScanReport, redact: boolean): Promi
 export async function decodeZResults(fragmentValue: string): Promise<ScanReport> {
   const trimmed = fragmentValue.trim();
   if (!trimmed) throw new Error("Empty share payload.");
+  if (trimmed.length > MAX_ZRESULTS_ENCODED_CHARS) {
+    throw new Error("Shared report link exceeds maximum allowed length.");
+  }
 
   let jsonStr: string;
   if (trimmed.startsWith("z1.")) {
@@ -279,18 +586,32 @@ export async function decodeZResults(fragmentValue: string): Promise<ScanReport>
       throw new Error("Browser does not support DecompressionStream.");
     }
     const bytes = base64UrlToBytes(trimmed.slice(3));
-    const decompressed = await streamTransform(bytes, new DecompressionStream("deflate-raw"));
+    const decompressed = await streamTransform(
+      bytes,
+      new DecompressionStream("deflate-raw"),
+      MAX_ZRESULTS_DECOMPRESSED_BYTES,
+    );
     jsonStr = new TextDecoder().decode(decompressed);
   } else if (trimmed.startsWith("p1.")) {
     const bytes = base64UrlToBytes(trimmed.slice(3));
+    if (bytes.byteLength > MAX_ZRESULTS_DECOMPRESSED_BYTES) {
+      throw new Error("Shared report exceeds maximum allowed size.");
+    }
     jsonStr = new TextDecoder().decode(bytes);
   } else {
     // Support plain deflate-raw base64url from companion scripts
     const bytes = base64UrlToBytes(trimmed);
     if (typeof DecompressionStream !== "undefined") {
-      const decompressed = await streamTransform(bytes, new DecompressionStream("deflate-raw"));
+      const decompressed = await streamTransform(
+        bytes,
+        new DecompressionStream("deflate-raw"),
+        MAX_ZRESULTS_DECOMPRESSED_BYTES,
+      );
       jsonStr = new TextDecoder().decode(decompressed);
     } else {
+      if (bytes.byteLength > MAX_ZRESULTS_DECOMPRESSED_BYTES) {
+        throw new Error("Shared report exceeds maximum allowed size.");
+      }
       jsonStr = new TextDecoder().decode(bytes);
     }
   }
@@ -304,16 +625,18 @@ export function buildItMarkdownSummary(
   redact: boolean,
 ): string {
   const safe = sanitizeReportForExport(report, redact);
+  const hostToScrub = redact ? report.localClient?.deviceHostname : undefined;
+  const effectiveAnalysis = redact ? analyzeScanReport(safe) : analysis;
   const lines: string[] = [
     `# W365 & Citrix Connection Diagnostic Summary`,
-    `- **Verdict**: ${analysis.headline} (${analysis.overallScore}/100)`,
-    `- **Windows 365 Native**: ${analysis.w365Verdict.headline} (${analysis.w365Verdict.transportLabel})`,
-    `- **Citrix Gateway & HDX**: ${analysis.citrixVerdict.headline} (${analysis.citrixVerdict.transportLabel})`,
+    `- **Verdict**: ${effectiveAnalysis.headline} (${effectiveAnalysis.overallScore}/100)`,
+    `- **Windows 365 Native**: ${effectiveAnalysis.w365Verdict.headline} (${effectiveAnalysis.w365Verdict.transportLabel})`,
+    `- **Citrix Gateway & HDX**: ${effectiveAnalysis.citrixVerdict.headline} (${effectiveAnalysis.citrixVerdict.transportLabel})`,
   ];
 
-  if (analysis.customNetScalerVerdict) {
+  if (effectiveAnalysis.customNetScalerVerdict) {
     lines.push(
-      `- **Custom Citrix Target**: ${analysis.customNetScalerVerdict.headline} (${analysis.customNetScalerVerdict.transportLabel})`,
+      `- **Custom Citrix Target**: ${effectiveAnalysis.customNetScalerVerdict.headline} (${effectiveAnalysis.customNetScalerVerdict.transportLabel})`,
     );
   }
 
@@ -375,10 +698,12 @@ export function buildItMarkdownSummary(
     }
   }
 
-  if (analysis.priorityActions.length > 0) {
+  if (effectiveAnalysis.priorityActions.length > 0) {
     lines.push("", "## Priority Findings");
-    for (const act of analysis.priorityActions) {
-      lines.push(`- **[${act.severity.toUpperCase()}] ${act.title}**: ${act.itRemediation}`);
+    for (const act of effectiveAnalysis.priorityActions) {
+      const title = redact ? scrubFreeText(act.title, hostToScrub) : act.title;
+      const remediation = redact ? scrubFreeText(act.itRemediation, hostToScrub) : act.itRemediation;
+      lines.push(`- **[${act.severity.toUpperCase()}] ${title}**: ${remediation}`);
     }
   }
 
@@ -394,7 +719,17 @@ export function buildItMarkdownSummary(
 
 export function buildChecksCsv(report: ScanReport, redact: boolean): string {
   const safe = sanitizeReportForExport(report, redact);
-  const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const esc = (v: unknown) => {
+    if (typeof v === "number" && Number.isFinite(v)) {
+      return `"${v}"`;
+    }
+    let str = String(v ?? "");
+    // Neutralize Excel/LibreOffice formula injection triggers
+    if (/^[\t\r\n ]*[=+\-@]|^[\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  };
   const rows = [
     ["id", "origin", "category", "name", "target", "protocol", "tlsInspection", "status", "latencyMs", "summary"].map(esc).join(","),
     ...safe.checks.map((c) =>

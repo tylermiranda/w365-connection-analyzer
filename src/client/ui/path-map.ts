@@ -8,6 +8,16 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+const SAFE_STATUS_CLASSES = new Set(["ready", "degraded", "blocked", "not_tested", "running", "idle"]);
+
+function safeStatusClass(status: unknown): string {
+  return typeof status === "string" && SAFE_STATUS_CLASSES.has(status) ? status : "";
+}
+
 function formatNatShort(nat: string | undefined): string {
   if (nat === "endpoint_independent") return "Full Cone / UDP";
   if (nat === "symmetric") return "Symmetric NAT";
@@ -20,15 +30,20 @@ export function renderVerdictAndSchematic(
   analysis: AnalysisResult | null,
   isRunning: boolean,
 ): string {
-  const scoreText = analysis ? `${analysis.overallScore}` : "--";
-  const rttText = report?.speed?.edgeRttMs != null ? `${report.speed.edgeRttMs}` : "--";
-  const bwText = report?.speed?.downloadMbps != null ? `${report.speed.downloadMbps}` : "--";
+  const scoreNum = finiteOrNull(analysis?.overallScore);
+  const rttNum = finiteOrNull(report?.speed?.edgeRttMs);
+  const bwNum = finiteOrNull(report?.speed?.downloadMbps);
+  const pathMtuNum = finiteOrNull(report?.localClient?.pathMtu);
+
+  const scoreText = scoreNum !== null ? `${scoreNum}` : "--";
+  const rttText = rttNum !== null ? `${rttNum}` : "--";
+  const bwText = bwNum !== null ? `${bwNum}` : "--";
   const natText = formatNatShort(report?.webrtc?.natType);
 
   const dotClass = isRunning
     ? "running"
     : analysis
-      ? analysis.overallVerdict
+      ? safeStatusClass(analysis.overallVerdict)
       : "";
 
   const headline = isRunning
@@ -37,8 +52,9 @@ export function renderVerdictAndSchematic(
       ? analysis.headline
       : "Ready to verify your Cloud PC connection";
 
-  const w365Status = analysis?.w365Verdict.status ?? "not_tested";
-  const ctxStatus = analysis?.citrixVerdict.status ?? "not_tested";
+  const w365Status = safeStatusClass(analysis?.w365Verdict.status) || "not_tested";
+  const ctxStatus = safeStatusClass(analysis?.citrixVerdict.status) || "not_tested";
+  const customStatus = safeStatusClass(analysis?.customNetScalerVerdict?.status) || "not_tested";
 
   const w365Check = report?.checks.find(
     (c) => c.id === "L-W365-SHORTPATH-UDP" || c.id === "B-W365-GATEWAY" || c.id === "B-W365-RDWEB",
@@ -55,11 +71,11 @@ export function renderVerdictAndSchematic(
         c.id === "B-CTX-HDX-STUN",
     );
 
-  const localGwMs = report?.localClient?.gatewayRttMs;
+  const localGwMs = finiteOrNull(report?.localClient?.gatewayRttMs);
   const vpnLabel =
     report?.localClient?.vpnOrSwgDetected && report.localClient.vpnOrSwgDetected.length > 0
       ? report.localClient.vpnOrSwgDetected.join(", ")
-      : localGwMs != null
+      : localGwMs !== null
         ? `Gateway ${localGwMs} ms`
         : "Browser / Local NIC";
 
@@ -67,8 +83,10 @@ export function renderVerdictAndSchematic(
     ? `${report.edge.colo ?? "Edge"} · ${report.edge.asOrganization ?? "ISP"}`
     : "Cloudflare Edge";
 
-  const w365MsLabel = w365Check?.latencyMs != null ? `${w365Check.latencyMs} ms` : isRunning ? "..." : "Standby";
-  const ctxMsLabel = ctxCheck?.latencyMs != null ? `${ctxCheck.latencyMs} ms` : isRunning ? "..." : "Standby";
+  const w365Lat = finiteOrNull(w365Check?.latencyMs);
+  const ctxLat = finiteOrNull(ctxCheck?.latencyMs);
+  const w365MsLabel = w365Lat !== null ? `${w365Lat} ms` : isRunning ? "..." : "Standby";
+  const ctxMsLabel = ctxLat !== null ? `${ctxLat} ms` : isRunning ? "..." : "Standby";
 
   const w365TlsNote = report?.checks.some((c) => c.category === "w365_native" && c.tlsInspection === "inspected")
     ? "TLS Inspected"
@@ -101,8 +119,8 @@ export function renderVerdictAndSchematic(
             </span>
             ${
               analysis?.customNetScalerVerdict
-                ? `<span class="proto-pill ${analysis.customNetScalerVerdict.status}">
-                    <span class="status-dot ${analysis.customNetScalerVerdict.status}"></span>
+                ? `<span class="proto-pill ${customStatus}">
+                    <span class="status-dot ${customStatus}"></span>
                     Custom Citrix Target: ${escapeHtml(analysis.customNetScalerVerdict.transportLabel)}
                   </span>`
                 : ""
@@ -113,15 +131,15 @@ export function renderVerdictAndSchematic(
         <div class="metrics-strip">
           <div class="metric-cell">
             <span class="metric-label">Readiness Score</span>
-            <div class="metric-value">${scoreText}<span class="metric-unit">/100</span></div>
+            <div class="metric-value">${escapeHtml(scoreText)}<span class="metric-unit">/100</span></div>
           </div>
           <div class="metric-cell">
             <span class="metric-label">Edge RTT</span>
-            <div class="metric-value">${rttText} <span class="metric-unit">ms</span></div>
+            <div class="metric-value">${escapeHtml(rttText)} <span class="metric-unit">ms</span></div>
           </div>
           <div class="metric-cell">
             <span class="metric-label">Download Speed</span>
-            <div class="metric-value">${bwText} <span class="metric-unit">Mbps</span></div>
+            <div class="metric-value">${escapeHtml(bwText)} <span class="metric-unit">Mbps</span></div>
           </div>
           <div class="metric-cell">
             <span class="metric-label">NAT Type</span>
@@ -133,7 +151,7 @@ export function renderVerdictAndSchematic(
       <div class="schematic-wrap">
         <div class="schematic-header">
           <span>Dual-Lane Transport Schematic (click any lane to filter checks)</span>
-          <span class="mono">${report?.localClient?.pathMtu ? `MTU ${report.localClient.pathMtu} · ` : ""}${escapeHtml(report?.edge?.tlsVersion ?? "TLS 1.3")}</span>
+          <span class="mono">${pathMtuNum !== null ? `MTU ${escapeHtml(String(pathMtuNum))} · ` : ""}${escapeHtml(report?.edge?.tlsVersion ?? "TLS 1.3")}</span>
         </div>
 
         <div class="schematic-diagram">

@@ -49,7 +49,7 @@ fi
 OUT_FILE="w365check-results.json"
 
 python3 - "$PROFILE" "$PLUGINS" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
-import datetime, glob, json, os, platform, re, shutil, socket, ssl, struct, subprocess, sys, time
+import datetime, glob, json, os, platform, re, socket, ssl, stat, struct, subprocess, sys, time
 
 profile, raw_plugins, workspace_fqdn, netscaler_fqdn, dry_run_flag, out_file = sys.argv[1:7]
 dry_run = dry_run_flag == "1"
@@ -57,6 +57,35 @@ started_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+
 checks = []
 plugin_telemetry = {}
 teams_opt_ready = None
+
+BLOCKED_HOSTS = {"localhost", "localhost.localdomain", "ip6-localhost", "metadata.google.internal"}
+FQDN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+TLD_RE = re.compile(r"^[a-z]{2,24}$")
+
+def validate_public_fqdn(raw, flag_name):
+    val = (raw or "").strip().lower().rstrip(".")
+    if not val:
+        return ""
+    if len(val) < 4 or len(val) > 253 or val in BLOCKED_HOSTS or IPV4_RE.match(val) or ":" in val:
+        print(f"Error: {flag_name} must be a valid public DNS hostname.", file=sys.stderr)
+        sys.exit(1)
+    labels = val.split(".")
+    if len(labels) < 2:
+        print(f"Error: {flag_name} must include a public domain suffix.", file=sys.stderr)
+        sys.exit(1)
+    tld = labels[-1]
+    if not TLD_RE.match(tld) or tld in ("local", "internal", "localhost"):
+        print(f"Error: {flag_name} must use a publicly routable TLD.", file=sys.stderr)
+        sys.exit(1)
+    for label in labels:
+        if not FQDN_LABEL_RE.match(label):
+            print(f"Error: {flag_name} contains invalid hostname characters.", file=sys.stderr)
+            sys.exit(1)
+    return val
+
+workspace_fqdn = validate_public_fqdn(workspace_fqdn, "--workspace-fqdn")
+netscaler_fqdn = validate_public_fqdn(netscaler_fqdn, "--netscaler-fqdn")
 
 CANONICAL_PLUGINS = ("zoom", "teams", "webex", "remotedx")
 
@@ -122,27 +151,15 @@ def add_check(cid, category, name, target, protocol, status, latency_ms,
         print(f"  [{status.upper():4s}] {name} ({lat}) - {summary}")
 
 def resolve_ipv4(host):
-    # Portable DNS fallback: dig -> nslookup -> python3 socket.getaddrinfo
-    if shutil.which("dig"):
-        try:
-            out = subprocess.check_output(["dig", "+short", "+time=2", host, "A"], stderr=subprocess.DEVNULL, text=True).strip().splitlines()
-            for line in out:
-                if re.match(r"^\d+\.\d+\.\d+\.\d+$", line.strip()):
-                    return line.strip()
-        except Exception:
-            pass
-    if shutil.which("nslookup"):
-        try:
-            out = subprocess.check_output(["nslookup", host], stderr=subprocess.DEVNULL, text=True)
-            ips = re.findall(r"Address:\s*(\d+\.\d+\.\d+\.\d+)", out)
-            if len(ips) >= 2:
-                return ips[-1]
-        except Exception:
-            pass
     try:
-        return socket.gethostbyname(host)
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+        for info in infos:
+            addr = info[4][0]
+            if addr and re.match(r"^\d+\.\d+\.\d+\.\d+$", addr):
+                return addr
     except Exception:
-        return None
+        pass
+    return None
 
 def probe_tls(cid, category, name, host, remediation):
     t0 = time.monotonic()
@@ -230,11 +247,21 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
         ms = None
         for _ in range(3):
             t0 = time.monotonic()
+            deadline = t0 + 1.1
             try:
                 sock.sendto(rec, (ip, 443))
-                resp, _ = sock.recvfrom(2048)
-                ms = round((time.monotonic() - t0) * 1000, 1)
-                break
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    sock.settimeout(remaining)
+                    candidate, sender = sock.recvfrom(2048)
+                    if sender == (ip, 443):
+                        resp = candidate
+                        ms = round((time.monotonic() - t0) * 1000, 1)
+                        break
+                if resp is not None:
+                    break
             except socket.timeout:
                 continue
 
@@ -243,9 +270,10 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
                       summary="UDP 443 DTLS probe timed out after 3 attempts; Citrix sessions may fall back to TCP 443.", remediation=remediation, soft=True)
             return
 
-        if len(resp) >= 14 and resp[0] == 22 and resp[1] == 0xFE and resp[2] in (0xFD, 0xFF):
+        # Verify DTLS 1.2 Handshake record (0x16, 0xFEFD/0xFEFF) with HelloVerifyRequest (0x03 at byte 13)
+        if len(resp) >= 14 and resp[0] == 22 and resp[1] == 0xFE and resp[2] in (0xFD, 0xFF) and resp[13] == 0x03:
             add_check(cid, category, name, f"{host}:443", "UDP 443 (DTLS 1.2)", "pass", ms,
-                      tls_inspection="direct", summary=f"Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ({ms} ms via {ip}).", soft=True)
+                      tls_inspection="unverified", summary=f"Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ({ms} ms via {ip}; certificate verified via TCP 443 check).", soft=True)
         else:
             add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", ms,
                       summary="Unexpected UDP 443 reply; Citrix may fall back to TCP 443.", remediation=remediation, soft=True)
@@ -457,7 +485,7 @@ nat_type = "unknown"
 
 if dry_run:
     add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478", "UDP 3478", "pass", 22.0, "not_applicable", None, "Dry-run synthetic check.", soft=True)
-    add_check("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net:443", "UDP 443 (DTLS 1.2)", "pass", 24.0, "direct", "DigiCert", "Dry-run synthetic check.", soft=True)
+    add_check("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net:443", "UDP 443 (DTLS 1.2)", "pass", 24.0, "unverified", None, "Dry-run synthetic check.", soft=True)
     for pid, cid, pname in [
         ("zoom", "L-PLUGIN-ZOOM", "Zoom VDI Plugin"),
         ("teams", "L-PLUGIN-TEAMS-SLIMCORE", "Microsoft Teams SlimCore (VDI 2.0)"),
@@ -583,8 +611,25 @@ report = {
     "checks": checks,
 }
 
-with open(out_file, "w", encoding="utf-8") as f:
-    json.dump(report, f, indent=2)
+flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+try:
+    fd = os.open(out_file, flags, 0o600)
+except OSError as exc:
+    print(f"Error: refusing to write {out_file} ({exc}).", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"Error: refusing to write non-regular file {out_file}.", file=sys.stderr)
+        sys.exit(1)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        fd = -1
+        json.dump(report, f, indent=2)
+finally:
+    if fd >= 0:
+        os.close(fd)
 
 if dry_run:
     print(json.dumps(report))
@@ -593,14 +638,22 @@ else:
 PYEOF
 
 if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
-  UPLOAD_URL="${API_BASE%/}/api/sessions/${SESSION}"
+  if [[ ! "$SESSION" =~ ^[a-fA-F0-9]{16,64}$ ]]; then
+    echo "Auto-upload skipped: --session must be 16 to 64 hexadecimal characters." >&2
+    exit 1
+  fi
+  if [[ ! "$API_BASE" =~ ^https://w365check\.tylermiranda\.com/?$ ]]; then
+    echo "Auto-upload skipped: --api-base must be https://w365check.tylermiranda.com." >&2
+    exit 1
+  fi
+  UPLOAD_URL="https://w365check.tylermiranda.com/api/sessions/${SESSION}"
   echo "Uploading ephemeral results (15-min TTL) to ${UPLOAD_URL} ..."
-  if curl -fsS -X PUT "$UPLOAD_URL" \
+  if curl -fsS --proto =https --globoff --max-redirs 0 -X PUT \
     -H "Content-Type: application/json; charset=utf-8" \
     -H "X-Write-Token: ${TOKEN}" \
-    --data-binary "@${OUT_FILE}" >/dev/null; then
+    --data-binary "@${OUT_FILE}" -- "$UPLOAD_URL" >/dev/null; then
     echo "Uploaded! Check your open browser tab to view the merged report."
   else
-    echo "Auto-upload failed. Drag and drop ${OUT_FILE} directly into ${API_BASE}." >&2
+    echo "Auto-upload failed. Drag and drop ${OUT_FILE} directly into https://w365check.tylermiranda.com." >&2
   fi
 fi

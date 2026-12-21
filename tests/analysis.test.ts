@@ -8,14 +8,16 @@ import {
   encodeZResults,
   mergeReports,
   parseImportedScanJson,
+  sanitizeDocUrl,
 } from "../src/client/analysis/merge";
-import { sanitizeReportForExport } from "../src/client/analysis/redact";
+import { maskIpString, sanitizeReportForExport } from "../src/client/analysis/redact";
 import { detectLatencySpikes } from "../src/client/probes/network";
 import {
   buildCompanionCommand,
   buildHomeOneLiner,
   renderCompanionCard,
 } from "../src/client/ui/companion-panel";
+import { renderVerdictAndSchematic } from "../src/client/ui/path-map";
 import { buildAiScanSnapshot } from "../src/client/analysis/ai-snapshot";
 import { DOC_LINKS, REPO_URL } from "../src/client/config";
 import { validateCustomFqdn } from "../src/shared/fqdn";
@@ -454,5 +456,176 @@ describe("GitHub Repo Link & Structured AI Snapshot", () => {
     const custom = snap.checks.find((c) => c.id === "B-CTX-CUSTOM-NETSCALER");
     expect(custom?.target).toBe("custom-target");
     expect(snap.overallScore).toBe(100);
+  });
+});
+
+describe("Security Audit Hardening Regressions", () => {
+  it("normalizes untrusted v1.0 JSON, blocks HTML/CSS injection in metrics/status, and allowlists docUrl", () => {
+    const crafted = {
+      schemaVersion: "1.0",
+      context: {
+        profile: "all",
+        startedAt: "2026-12-21T00:00:00Z",
+        completedAt: "2026-12-21T00:00:05Z",
+        sources: ["imported"],
+      },
+      edge: { ip: "203.0.113.10", asn: "not-a-number", asOrganization: "ISP", colo: "ORD", city: null, region: null, country: "US", tlsVersion: "TLSv1.3", httpProtocol: "h3" },
+      speed: {
+        downloadMbps: "<style>body{display:none}</style>",
+        edgeRttMs: "<img src=x onerror=alert(1)>",
+        jitterMs: 3,
+        samplesMs: [10, "bad"],
+        periodicSpikesDetected: false,
+        maxSpikeMs: null,
+      },
+      webrtc: null,
+      localClient: {
+        pathMtu: "<style>*{color:red}</style>",
+        gatewayRttMs: "evil",
+      },
+      checks: [
+        {
+          id: "B-W365-RDWEB",
+          origin: "imported",
+          category: "w365_native",
+          name: "Feed",
+          target: "rdweb.wvd.microsoft.com",
+          protocol: "TCP 443",
+          status: 'pass"><style>body{display:none}</style>',
+          latencyMs: "<style>.evil{}</style>",
+          tlsInspection: "direct",
+          summary: "ok",
+          docUrl: "https://evil.example/phish",
+        },
+        {
+          id: "L-PLUGIN-ZOOM",
+          origin: "imported",
+          category: "client_host",
+          name: "Zoom",
+          target: "Zoom",
+          protocol: "VDI Plugin",
+          status: "pass",
+          latencyMs: 12,
+          tlsInspection: "not_applicable",
+          summary: "ok",
+          docUrl: DOC_LINKS.zoomVdi,
+        },
+      ],
+    };
+
+    const parsed = parseImportedScanJson(crafted);
+    expect(parsed.checks[0].status).toBe("info");
+    expect(parsed.checks[0].latencyMs).toBeNull();
+    expect(parsed.checks[0].docUrl).toBeUndefined();
+    expect(parsed.checks[1].docUrl).toBe(DOC_LINKS.zoomVdi);
+    expect(parsed.speed?.downloadMbps).toBeNull();
+    expect(parsed.speed?.edgeRttMs).toBeNull();
+    expect(parsed.localClient?.pathMtu).toBeNull();
+
+    expect(sanitizeDocUrl("javascript:alert(1)")).toBeUndefined();
+    expect(sanitizeDocUrl("http://learn.microsoft.com/doc")).toBeUndefined();
+    expect(sanitizeDocUrl("https://evil.example/doc")).toBeUndefined();
+    expect(sanitizeDocUrl(DOC_LINKS.w365Network)).toBe(DOC_LINKS.w365Network);
+
+    // Even if malformed data reaches compareReports or renderVerdictAndSchematic directly, no raw HTML leaks
+    const html = renderVerdictAndSchematic(crafted as unknown as ScanReport, analyzeScanReport(parsed), false);
+    expect(html).not.toContain("<style>");
+    expect(html).not.toContain("<img");
+
+    const diff = compareReports(crafted as unknown as ScanReport, parsed);
+    expect(diff[0].beforeMs).toBeNull();
+  });
+
+  it("strips invalid/injected custom FQDNs from companion commands and uses mktemp on macOS", () => {
+    const winCmd = buildCompanionCommand("windows", null, "all", "ok.company.com; calc.exe", "$(whoami).corp.com");
+    expect(winCmd).not.toContain("-WorkspaceFqdn");
+    expect(winCmd).not.toContain("-NetScalerFqdn");
+    expect(winCmd).not.toContain("calc.exe");
+    expect(winCmd).not.toContain("whoami");
+
+    const macOneLiner = buildHomeOneLiner("macos", null, "all", "ok.company.com | id", "-f/etc/passwd");
+    expect(macOneLiner).not.toContain("--workspace-fqdn");
+    expect(macOneLiner).not.toContain("--netscaler-fqdn");
+    expect(macOneLiner).not.toContain("/etc/passwd");
+    expect(macOneLiner).not.toContain("/tmp/w365check.sh");
+    expect(macOneLiner).toContain("mktemp");
+  });
+
+  it("rejects oversized #zresults= fragments and deflate bombs", async () => {
+    await expect(decodeZResults("z1." + "A".repeat(140_000))).rejects.toThrow(/length/i);
+
+    // Construct a ~1 MB repeating payload compressed with deflate-raw into a tiny fragment
+    const big = new TextEncoder().encode(JSON.stringify({ pad: "A".repeat(700_000) }));
+    const cs = new CompressionStream("deflate-raw");
+    const writer = cs.writable.getWriter();
+    void writer.write(big).then(() => writer.close());
+    const reader = cs.readable.getReader();
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      total += value.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      merged.set(p, off);
+      off += p.byteLength;
+    }
+    let bin = "";
+    for (let i = 0; i < merged.length; i++) bin += String.fromCharCode(merged[i]);
+    const b64url = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    expect(b64url.length).toBeLessThan(10_000);
+    await expect(decodeZResults(`z1.${b64url}`)).rejects.toThrow(/size/i);
+  });
+
+  it("neutralizes CSV formula injection in buildChecksCsv", () => {
+    const r = sampleReport();
+    r.checks[0].name = "=HYPERLINK(\"http://evil.example\",\"click\")";
+    r.checks[0].summary = "+cmd|' /C calc'!A0";
+    r.checks[0].target = "@SUM(1+1)";
+    const csv = buildChecksCsv(r, false);
+    expect(csv).toContain(`"'=HYPERLINK`);
+    expect(csv).toContain(`"'+cmd`);
+    expect(csv).toContain(`"'@SUM`);
+  });
+
+  it("masks IPv4:port STUN addresses, redacts proxyPacUrl, and scrubs priority action gateway IPs", () => {
+    expect(maskIpString("203.0.113.42:54321")).toBe("203.0.113.0/24");
+    expect(maskIpString("192.168.1.1:8080")).toBe("[REDACTED-LAN-IP]");
+    expect(maskIpString("[2001:db8:85a3::1]:54321")).toBe("2001:db8::/32 [redacted]");
+
+    const r = sampleReport();
+    r.localClient = {
+      ...r.localClient,
+      proxyPacUrl: "https://pac.corp.internal/proxy.pac?tenant=acme&token=secret123",
+    };
+    r.checks.push({
+      id: "L-LOCAL-GATEWAY",
+      origin: "local_script",
+      category: "local_network",
+      name: "Local Router / Gateway RTT",
+      target: "192.168.50.1",
+      protocol: "ICMP",
+      status: "fail",
+      latencyMs: 95,
+      tlsInspection: "not_applicable",
+      summary: "High ping to 192.168.50.1 from CORP-LT-402.",
+      remediation: "Check router 192.168.50.1.",
+    });
+
+    const safe = sanitizeReportForExport(r, true);
+    expect(safe.webrtc?.stunResults[1].mappedAddress).toBe("203.0.113.0/24");
+    expect(safe.localClient?.proxyPacUrl).toBe("[REDACTED-PAC-URL]");
+    const gwCheck = safe.checks.find((c) => c.id === "L-LOCAL-GATEWAY");
+    expect(gwCheck?.target).toBe("[REDACTED-LAN-IP]");
+    expect(gwCheck?.remediation).not.toContain("192.168.50.1");
+
+    const md = buildItMarkdownSummary(r, analyzeScanReport(r), true);
+    expect(md).not.toContain("192.168.50.1");
+    expect(md).not.toContain("CORP-LT-402");
+    expect(md).not.toContain("203.0.113.88");
   });
 });

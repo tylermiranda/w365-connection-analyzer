@@ -30,6 +30,7 @@ import {
   encodeZResults,
   mergeReports,
   parseImportedScanJson,
+  sanitizeDocUrl,
 } from "./analysis/merge";
 import { sanitizeReportForExport } from "./analysis/redact";
 import { DOC_LINKS, PAYPAL_TIP_URL, REPO_URL } from "./config";
@@ -232,6 +233,33 @@ function escapeHtml(s: string): string {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+const SAFE_CHECK_STATUSES = new Set(["pass", "warn", "fail", "info", "skipped"]);
+const SAFE_ACTION_SEVERITIES = new Set(["fail", "warn", "info"]);
+
+function safeCheckStatusClass(status: unknown): string {
+  return typeof status === "string" && SAFE_CHECK_STATUSES.has(status) ? status : "info";
+}
+
+function safeSeverityClass(severity: unknown): string {
+  return typeof severity === "string" && SAFE_ACTION_SEVERITIES.has(severity) ? severity : "info";
+}
+
+function formatLatencyMs(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value} ms` : "--";
+}
+
+function validateCustomFqdnInputs(): { ok: true; workspaceFqdn: string; netscalerFqdn: string } | { ok: false; error: string } {
+  const wsCheck = validateCustomFqdn(state.workspaceFqdn);
+  if (!wsCheck.valid) {
+    return { ok: false, error: wsCheck.error ?? "Invalid Workspace hostname." };
+  }
+  const nsCheck = validateCustomFqdn(state.netscalerFqdn);
+  if (!nsCheck.valid) {
+    return { ok: false, error: nsCheck.error ?? "Invalid NetScaler Gateway hostname." };
+  }
+  return { ok: true, workspaceFqdn: wsCheck.normalized, netscalerFqdn: nsCheck.normalized };
 }
 
 function showToast(msg: string) {
@@ -664,6 +692,8 @@ function renderTable(checks: DiagnosticCheck[]): string {
             .map((c) => {
               const tls = renderTlsLabel(c.tlsInspection);
               const isOpen = state.expandedCheckId === c.id;
+              const statusCls = safeCheckStatusClass(c.status);
+              const safeDoc = sanitizeDocUrl(c.docUrl);
               return `
                 <tr class="ledger-row" data-expand-check="${escapeHtml(c.id)}">
                   <td>
@@ -674,12 +704,12 @@ function renderTable(checks: DiagnosticCheck[]): string {
                   <td class="mono" style="font-size:12.5px; color:var(--muted); white-space:nowrap;">${escapeHtml(c.protocol)}</td>
                   <td><span class="tls-label ${tls.cls}">${tls.text}</span></td>
                   <td>
-                    <span class="status-pill ${c.status}">
-                      <span class="status-dot ${c.status}"></span>
+                    <span class="status-pill ${statusCls}">
+                      <span class="status-dot ${statusCls}"></span>
                       ${escapeHtml(renderStatusLabel(c))}
                     </span>
                   </td>
-                  <td class="num mono" style="white-space:nowrap;">${c.latencyMs !== null ? `${c.latencyMs} ms` : "--"}</td>
+                  <td class="num mono" style="white-space:nowrap;">${escapeHtml(formatLatencyMs(c.latencyMs))}</td>
                 </tr>
                 ${
                   isOpen
@@ -688,7 +718,7 @@ function renderTable(checks: DiagnosticCheck[]): string {
                           <div><strong>Summary:</strong> ${escapeHtml(c.summary)}</div>
                           ${c.tlsIssuer ? `<div style="margin-top:4px;"><strong>TLS Issuer:</strong> <span class="mono">${escapeHtml(c.tlsIssuer)}</span></div>` : ""}
                           ${c.remediation ? `<div style="margin-top:4px;"><strong>Fix / IT Guidance:</strong> ${escapeHtml(c.remediation)}</div>` : ""}
-                          ${c.docUrl ? `<div style="margin-top:6px;"><a href="${escapeHtml(c.docUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Official Documentation &rarr;</a></div>` : ""}
+                          ${safeDoc ? `<div style="margin-top:6px;"><a href="${escapeHtml(safeDoc)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Official Documentation &rarr;</a></div>` : ""}
                         </td>
                       </tr>`
                     : ""
@@ -724,16 +754,28 @@ function renderBaselineComparison(): string {
           </thead>
           <tbody>
             ${diffs
-              .map(
-                (d) => `
+              .map((d) => {
+                const beforeText =
+                  typeof d.beforeMs === "number" && Number.isFinite(d.beforeMs)
+                    ? `(${d.beforeMs} ms)`
+                    : "";
+                const afterText =
+                  typeof d.afterMs === "number" && Number.isFinite(d.afterMs)
+                    ? `(${d.afterMs} ms)`
+                    : "";
+                const deltaText =
+                  typeof d.deltaMs === "number" && Number.isFinite(d.deltaMs)
+                    ? `${d.deltaMs > 0 ? "+" : ""}${d.deltaMs} ms`
+                    : "--";
+                return `
                 <tr>
                   <td class="check-name">${escapeHtml(d.name)}</td>
-                  <td class="mono">${escapeHtml(d.beforeStatus)} ${d.beforeMs !== null ? `(${d.beforeMs} ms)` : ""}</td>
-                  <td class="mono">${escapeHtml(d.afterStatus)} ${d.afterMs !== null ? `(${d.afterMs} ms)` : ""}</td>
-                  <td class="num mono">${d.deltaMs !== null ? `${d.deltaMs > 0 ? "+" : ""}${d.deltaMs} ms` : "--"}</td>
+                  <td class="mono">${escapeHtml(d.beforeStatus)} ${escapeHtml(beforeText)}</td>
+                  <td class="mono">${escapeHtml(d.afterStatus)} ${escapeHtml(afterText)}</td>
+                  <td class="num mono">${escapeHtml(deltaText)}</td>
                   <td><span class="status-pill ${d.change === "improved" ? "pass" : d.change === "regressed" ? "fail" : "info"}">${escapeHtml(d.change)}</span></td>
-                </tr>`,
-              )
+                </tr>`;
+              })
               .join("")}
           </tbody>
         </table>
@@ -846,9 +888,10 @@ function render() {
             actions.length > 0
               ? `<section class="priority-stack" aria-label="Priority actions">
                   ${actions
-                    .map(
-                      (a) => `
-                    <article class="priority-card ${a.severity}">
+                    .map((a) => {
+                      const safeDoc = sanitizeDocUrl(a.docUrl);
+                      return `
+                    <article class="priority-card ${safeSeverityClass(a.severity)}">
                       <div class="priority-top">
                         <div>
                           <h3 class="priority-title">${escapeHtml(a.title)}</h3>
@@ -859,11 +902,11 @@ function render() {
                         <summary>Show IT Firewall &amp; Zscaler Bypass Rules</summary>
                         <p>
                           ${escapeHtml(a.itRemediation)}
-                          ${a.docUrl ? ` <a href="${escapeHtml(a.docUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Official Docs &rarr;</a>` : ""}
+                          ${safeDoc ? ` <a href="${escapeHtml(safeDoc)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Official Docs &rarr;</a>` : ""}
                         </p>
                       </details>
-                    </article>`,
-                    )
+                    </article>`;
+                    })
                     .join("")}
                 </section>`
               : ""
@@ -1070,13 +1113,23 @@ function wireEvents() {
   });
 
   document.getElementById("btn-copy-cmd")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
     const cmd = buildHomeOneLiner(
       state.companion.osTab,
       state.companion.session,
       state.profile,
-      state.workspaceFqdn,
-      state.netscalerFqdn,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
       state.companion.selectedPlugins,
     );
     await navigator.clipboard.writeText(cmd);
@@ -1085,13 +1138,23 @@ function wireEvents() {
   });
 
   document.getElementById("btn-copy-manual-cmd")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
     const cmd = buildCompanionCommand(
       state.companion.osTab,
       state.companion.session,
       state.profile,
-      state.workspaceFqdn,
-      state.netscalerFqdn,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
       state.companion.selectedPlugins,
     );
     await navigator.clipboard.writeText(cmd);

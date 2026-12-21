@@ -41,6 +41,41 @@ $StartedAt = (Get-Date).ToUniversalTime().ToString("o")
 $Checks = New-Object System.Collections.ArrayList
 $PluginTelemetry = [ordered]@{}
 
+function Test-PublicFqdn {
+  param([string]$Raw)
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return "" }
+  $candidate = $Raw.Trim().ToLowerInvariant().TrimEnd(".")
+  if ($candidate.Length -lt 4 -or $candidate.Length -gt 253) { return $null }
+  if ($candidate -in @("localhost", "localhost.localdomain", "ip6-localhost", "metadata.google.internal")) { return $null }
+  if ($candidate -match '^\d{1,3}(\.\d{1,3}){3}$' -or $candidate.Contains(":")) { return $null }
+  $labels = $candidate -split "\."
+  if ($labels.Count -lt 2) { return $null }
+  $tld = $labels[$labels.Count - 1]
+  if ($tld -notmatch '^[a-z]{2,24}$' -or $tld -in @("local", "internal", "localhost")) { return $null }
+  foreach ($label in $labels) {
+    if ($label -notmatch '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') { return $null }
+  }
+  return $candidate
+}
+
+if (-not [string]::IsNullOrWhiteSpace($WorkspaceFqdn)) {
+  $validatedWs = Test-PublicFqdn -Raw $WorkspaceFqdn
+  if ($null -eq $validatedWs) {
+    Write-Host "Error: -WorkspaceFqdn must be a valid public DNS hostname." -ForegroundColor Red
+    exit 1
+  }
+  $WorkspaceFqdn = $validatedWs
+}
+
+if (-not [string]::IsNullOrWhiteSpace($NetScalerFqdn)) {
+  $validatedNs = Test-PublicFqdn -Raw $NetScalerFqdn
+  if ($null -eq $validatedNs) {
+    Write-Host "Error: -NetScalerFqdn must be a valid public DNS hostname." -ForegroundColor Red
+    exit 1
+  }
+  $NetScalerFqdn = $validatedNs
+}
+
 function Resolve-EnabledPlugins {
   param([string[]]$RawPlugins)
   $canonical = @("zoom", "teams", "webex", "remotedx")
@@ -251,9 +286,27 @@ function Test-TlsEndpoint {
       return
     }
     $tcp.EndConnect($iar)
-    $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, { $true })
+    $tlsState = @{
+      invoked = $false
+      errors  = [System.Net.Security.SslPolicyErrors]::None
+    }
+    $valCb = [System.Net.Security.RemoteCertificateValidationCallback]{
+      param($sender, $certificate, $chain, $sslPolicyErrors)
+      $tlsState.invoked = $true
+      $tlsState.errors = $sslPolicyErrors
+      return $true
+    }
+    $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, $valCb)
     $ssl.ReadTimeout = 4500
-    $ssl.AuthenticateAsClient($HostName)
+    $tlsProtocols = [System.Security.Authentication.SslProtocols]::Tls12
+    try {
+      $tlsProtocols = $tlsProtocols -bor [System.Security.Authentication.SslProtocols]::Tls13
+    } catch {}
+    try {
+      $ssl.AuthenticateAsClient($HostName, $null, $tlsProtocols, $false)
+    } catch [System.NotSupportedException] {
+      $ssl.AuthenticateAsClient($HostName, $null, [System.Security.Authentication.SslProtocols]::Tls12, $false)
+    }
     $sw.Stop()
     $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
     $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
@@ -261,8 +314,17 @@ function Test-TlsEndpoint {
     $ssl.Close()
     $tcp.Close()
 
+    if (-not $tlsState.invoked -or $tlsState.errors -ne [System.Net.Security.SslPolicyErrors]::None) {
+      $errLabel = if ($tlsState.invoked) { "$($tlsState.errors)" } else { "ValidationCallbackNotInvoked" }
+      Add-Check -Id $Id -Category $Category -Name $Name -Target $HostName -Protocol "TCP 443" `
+        -Status "fail" -LatencyMs $ms -TlsInspection "unverified" -TlsIssuer $issuer `
+        -Summary "TLS certificate validation failed ($errLabel) for $HostName (issuer: $issuer)." `
+        -Remediation $Remediation -IsHostOnly $IsHostOnly
+      return
+    }
+
     $trusted = Test-TrustedPublicIssuer -Issuer $issuer
-    $tlsState = if ($trusted) { "direct" } else { "inspected" }
+    $tlsStateStr = if ($trusted) { "direct" } else { "inspected" }
     $status = if (-not $trusted) { "fail" } elseif ($ms -gt 220) { "warn" } else { "pass" }
     $summary = if (-not $trusted) {
       "TLS certificate issuer appears to be a proxy/SWG ($issuer). Bypass SSL inspection for $HostName."
@@ -270,7 +332,7 @@ function Test-TlsEndpoint {
       "Direct uninspected TLS 443 handshake verified ($ms ms)."
     }
     Add-Check -Id $Id -Category $Category -Name $Name -Target $HostName -Protocol "TCP 443" `
-      -Status $status -LatencyMs $ms -TlsInspection $tlsState -TlsIssuer $issuer `
+      -Status $status -LatencyMs $ms -TlsInspection $tlsStateStr -TlsIssuer $issuer `
       -Summary $summary -Remediation $Remediation -IsHostOnly $IsHostOnly
   } catch {
     $sw.Stop()
@@ -425,10 +487,19 @@ function Test-CitrixDtlsUdp443 {
       $sw = [System.Diagnostics.Stopwatch]::StartNew()
       try {
         [void]$udp.Send($pkt, $pkt.Length, $ep)
-        $resp = $udp.Receive([ref]$remoteEp)
-        $sw.Stop()
-        $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
-        break
+        while ($sw.ElapsedMilliseconds -lt 1100) {
+          $remaining = [math]::Max(100, 1100 - [int]$sw.ElapsedMilliseconds)
+          $udp.Client.ReceiveTimeout = $remaining
+          $candidate = $udp.Receive([ref]$remoteEp)
+          if ($remoteEp.Address.Equals($ip) -and $remoteEp.Port -eq 443) {
+            $resp = $candidate
+            $sw.Stop()
+            $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            break
+          }
+        }
+        if ($null -ne $resp) { break }
+        $timedOut = $true
       } catch [System.Net.Sockets.SocketException] {
         $sw.Stop()
         if ($_.Exception.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut) {
@@ -447,11 +518,12 @@ function Test-CitrixDtlsUdp443 {
       return
     }
 
-    $validDtls = ($resp.Length -ge 14 -and $resp[0] -eq 0x16 -and $resp[1] -eq 0xFE -and ($resp[2] -eq 0xFD -or $resp[2] -eq 0xFF))
+    # Verify DTLS 1.2 Handshake record (0x16, 0xFEFD/0xFEFF) with HelloVerifyRequest (0x03 at byte 13)
+    $validDtls = ($resp.Length -ge 14 -and $resp[0] -eq 0x16 -and $resp[1] -eq 0xFE -and ($resp[2] -eq 0xFD -or $resp[2] -eq 0xFF) -and $resp[13] -eq 0x03)
     if ($validDtls) {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443 (DTLS 1.2)" `
-        -Status "pass" -LatencyMs $ms -TlsInspection "direct" `
-        -Summary "Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ($ms ms via $ip)." -SoftCheck $true
+        -Status "pass" -LatencyMs $ms -TlsInspection "unverified" `
+        -Summary "Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ($ms ms via $ip; certificate verified via TCP 443 check)." -SoftCheck $true
     } else {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
         -Status "warn" -LatencyMs $ms -Summary "Received non-DTLS reply on UDP 443; Citrix may fall back to TCP 443." `
@@ -1029,23 +1101,55 @@ $report = [ordered]@{
 
 $json = $report | ConvertTo-Json -Depth 8 -Compress
 $outFile = Join-Path (Get-Location) "w365check-results.json"
+if (Test-Path -LiteralPath $outFile) {
+  $existingItem = Get-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+  if ($existingItem -and (($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+    Write-Host "Refusing to write output: $outFile is a symbolic link or reparse point." -ForegroundColor Red
+    exit 1
+  }
+}
 [System.IO.File]::WriteAllText($outFile, ($report | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
+try {
+  $acl = Get-Acl -LiteralPath $outFile
+  $acl.SetAccessRuleProtection($true, $false)
+  $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($me, "FullControl", "Allow")
+  $acl.SetAccessRule($rule)
+  Set-Acl -LiteralPath $outFile -AclObject $acl
+} catch {}
 Write-Host ""
 Write-Host "Saved local report: $outFile" -ForegroundColor Cyan
 
 if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [string]::IsNullOrWhiteSpace($Token)) {
-  $uploadUrl = "$($ApiBase.TrimEnd('/'))/api/sessions/$Session"
+  if ($Session -notmatch '^[a-fA-F0-9]{16,64}$') {
+    Write-Host "Auto-upload skipped: -Session must be 16 to 64 hexadecimal characters." -ForegroundColor Red
+    exit 1
+  }
+  $apiUri = $null
+  $validApi = [System.Uri]::TryCreate($ApiBase.Trim(), [System.UriKind]::Absolute, [ref]$apiUri) -and
+              $apiUri.Scheme -eq "https" -and
+              $apiUri.Host.ToLowerInvariant() -eq "w365check.tylermiranda.com" -and
+              $apiUri.IsDefaultPort -and
+              [string]::IsNullOrEmpty($apiUri.UserInfo) -and
+              [string]::IsNullOrEmpty($apiUri.Query) -and
+              [string]::IsNullOrEmpty($apiUri.Fragment) -and
+              ($apiUri.AbsolutePath -eq "" -or $apiUri.AbsolutePath -eq "/")
+  if (-not $validApi) {
+    Write-Host "Auto-upload skipped: -ApiBase must be https://w365check.tylermiranda.com." -ForegroundColor Red
+    exit 1
+  }
+  $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/$Session"
   Write-Host "Uploading ephemeral results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
   try {
-    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -TimeoutSec 15
+    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15
     if ($resp.ok) {
       Write-Host "Uploaded! Check your open browser tab to view the merged report." -ForegroundColor Green
       exit 0
     }
   } catch {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
-    Write-Host "Fallback: drag and drop $outFile directly into $ApiBase" -ForegroundColor Yellow
+    Write-Host "Fallback: drag and drop $outFile directly into https://w365check.tylermiranda.com" -ForegroundColor Yellow
   }
 } else {
-  Write-Host "Standalone mode: import $outFile into $ApiBase (or re-run with -Session and -Token)." -ForegroundColor Green
+  Write-Host "Standalone mode: import $outFile into https://w365check.tylermiranda.com (or re-run with -Session and -Token)." -ForegroundColor Green
 }

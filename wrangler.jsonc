@@ -2,6 +2,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "w365check",
   "main": "src/worker/index.ts",
+  "workers_dev": false,
+  "preview_urls": false,
   "compatibility_date": "2026-01-15",
   "compatibility_flags": ["nodejs_compat"],
   "assets": {

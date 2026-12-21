@@ -5,8 +5,13 @@ import {
   type ProtocolProfile,
   type SessionCreateResponse,
 } from "../../shared/types";
+import { validateCustomFqdn } from "../../shared/fqdn";
 import { PLUGIN_CHECK_META } from "../config";
 import { SCRIPT_HASHES } from "../../shared/script-hashes.generated";
+
+const DEFAULT_ORIGIN = "https://w365check.tylermiranda.com";
+const SAFE_SESSION_ID_RE = /^[a-f0-9]{16,64}$/i;
+const SAFE_WRITE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 export interface CompanionUiState {
   osTab: "windows" | "macos";
@@ -43,6 +48,40 @@ function escapeHtml(s: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function getSafeOrigin(): string {
+  if (typeof window === "undefined") return DEFAULT_ORIGIN;
+  try {
+    const parsed = new URL(window.location.origin);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.origin;
+    }
+  } catch {
+    // Fall back to canonical origin
+  }
+  return DEFAULT_ORIGIN;
+}
+
+function sanitizeFqdnForCommand(raw: string): string {
+  const res = validateCustomFqdn(raw);
+  return res.valid && res.normalized ? res.normalized : "";
+}
+
+function sanitizeSessionForCommand(
+  session: SessionCreateResponse | null,
+): { sessionId: string; writeToken: string } | null {
+  if (!session) return null;
+  const sessionId = session.sessionId?.trim() ?? "";
+  const writeToken = session.writeToken?.trim() ?? "";
+  if (!SAFE_SESSION_ID_RE.test(sessionId) || !SAFE_WRITE_TOKEN_RE.test(writeToken)) {
+    return null;
+  }
+  return { sessionId, writeToken };
+}
+
+function safeProfileArg(profile: ProtocolProfile): ProtocolProfile {
+  return profile === "w365" || profile === "citrix" ? profile : "all";
+}
+
 export function buildCompanionCommand(
   osTab: "windows" | "macos",
   session: SessionCreateResponse | null,
@@ -51,38 +90,43 @@ export function buildCompanionCommand(
   netscalerFqdn: string,
   selectedPlugins?: readonly PluginCheckId[],
 ): string {
-  const origin = typeof window !== "undefined" ? window.location.origin : "https://w365check.tylermiranda.com";
+  const origin = getSafeOrigin();
   const pluginsArg = formatPluginsCliArg(selectedPlugins);
+  const safeProfile = safeProfileArg(profile);
+  const safeSession = sanitizeSessionForCommand(session);
+  const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
+  const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
+
   if (osTab === "windows") {
     const parts = [
       `powershell -ExecutionPolicy Bypass -File "$HOME\\Downloads\\w365check.ps1"`,
-      `-Profile ${profile === "w365" ? "W365" : profile === "citrix" ? "Citrix" : "All"}`,
+      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
     ];
     if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
-    if (session) {
-      parts.push(`-Session ${session.sessionId}`, `-Token ${session.writeToken}`);
-      if (!origin.includes("w365check.tylermiranda.com")) {
+    if (safeSession) {
+      parts.push(`-Session ${safeSession.sessionId}`, `-Token ${safeSession.writeToken}`);
+      if (origin !== DEFAULT_ORIGIN) {
         parts.push(`-ApiBase "${origin}"`);
       }
     }
-    if (workspaceFqdn) parts.push(`-WorkspaceFqdn ${workspaceFqdn}`);
-    if (netscalerFqdn) parts.push(`-NetScalerFqdn ${netscalerFqdn}`);
+    if (safeWs) parts.push(`-WorkspaceFqdn ${safeWs}`);
+    if (safeNs) parts.push(`-NetScalerFqdn ${safeNs}`);
     return parts.join(" ");
   }
 
   const parts = [
     `bash ~/Downloads/w365check.sh`,
-    `--profile ${profile}`,
+    `--profile ${safeProfile}`,
   ];
   if (pluginsArg) parts.push(`--plugins ${pluginsArg}`);
-  if (session) {
-    parts.push(`--session ${session.sessionId}`, `--token ${session.writeToken}`);
-    if (!origin.includes("w365check.tylermiranda.com")) {
+  if (safeSession) {
+    parts.push(`--session ${safeSession.sessionId}`, `--token ${safeSession.writeToken}`);
+    if (origin !== DEFAULT_ORIGIN) {
       parts.push(`--api-base "${origin}"`);
     }
   }
-  if (workspaceFqdn) parts.push(`--workspace-fqdn ${workspaceFqdn}`);
-  if (netscalerFqdn) parts.push(`--netscaler-fqdn ${netscalerFqdn}`);
+  if (safeWs) parts.push(`--workspace-fqdn ${safeWs}`);
+  if (safeNs) parts.push(`--netscaler-fqdn ${safeNs}`);
   return parts.join(" ");
 }
 
@@ -94,41 +138,42 @@ export function buildHomeOneLiner(
   netscalerFqdn = "",
   selectedPlugins?: readonly PluginCheckId[],
 ): string {
-  const origin = typeof window !== "undefined" ? window.location.origin : "https://w365check.tylermiranda.com";
+  const origin = getSafeOrigin();
   const pluginsArg = formatPluginsCliArg(selectedPlugins);
+  const safeProfile = safeProfileArg(profile);
+  const safeSession = sanitizeSessionForCommand(session);
+  const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
+  const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
+
   if (osTab === "windows") {
     const parts = [
       `irm ${origin}/scripts/w365check.ps1 -OutFile $env:TEMP\\w365check.ps1;`,
       `powershell -ExecutionPolicy Bypass -File $env:TEMP\\w365check.ps1`,
-      `-Profile ${profile === "w365" ? "W365" : profile === "citrix" ? "Citrix" : "All"}`,
+      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
     ];
     if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
-    if (session) {
-      parts.push(`-Session ${session.sessionId}`, `-Token ${session.writeToken}`);
-      if (!origin.includes("w365check.tylermiranda.com")) {
+    if (safeSession) {
+      parts.push(`-Session ${safeSession.sessionId}`, `-Token ${safeSession.writeToken}`);
+      if (origin !== DEFAULT_ORIGIN) {
         parts.push(`-ApiBase "${origin}"`);
       }
     }
-    if (workspaceFqdn) parts.push(`-WorkspaceFqdn ${workspaceFqdn}`);
-    if (netscalerFqdn) parts.push(`-NetScalerFqdn ${netscalerFqdn}`);
+    if (safeWs) parts.push(`-WorkspaceFqdn ${safeWs}`);
+    if (safeNs) parts.push(`-NetScalerFqdn ${safeNs}`);
     return parts.join(" ");
   }
 
-  const parts = [
-    `curl -fsSL ${origin}/scripts/w365check.sh -o /tmp/w365check.sh &&`,
-    `bash /tmp/w365check.sh`,
-    `--profile ${profile}`,
-  ];
-  if (pluginsArg) parts.push(`--plugins ${pluginsArg}`);
-  if (session) {
-    parts.push(`--session ${session.sessionId}`, `--token ${session.writeToken}`);
-    if (!origin.includes("w365check.tylermiranda.com")) {
-      parts.push(`--api-base "${origin}"`);
+  const runArgs = [`--profile ${safeProfile}`];
+  if (pluginsArg) runArgs.push(`--plugins ${pluginsArg}`);
+  if (safeSession) {
+    runArgs.push(`--session ${safeSession.sessionId}`, `--token ${safeSession.writeToken}`);
+    if (origin !== DEFAULT_ORIGIN) {
+      runArgs.push(`--api-base "${origin}"`);
     }
   }
-  if (workspaceFqdn) parts.push(`--workspace-fqdn ${workspaceFqdn}`);
-  if (netscalerFqdn) parts.push(`--netscaler-fqdn ${netscalerFqdn}`);
-  return parts.join(" ");
+  if (safeWs) runArgs.push(`--workspace-fqdn ${safeWs}`);
+  if (safeNs) runArgs.push(`--netscaler-fqdn ${safeNs}`);
+  return `tmp=$(mktemp) && curl -fsSL ${origin}/scripts/w365check.sh -o "$tmp" && bash "$tmp" ${runArgs.join(" ")}; rm -f "$tmp"`;
 }
 
 export function renderCompanionCard(

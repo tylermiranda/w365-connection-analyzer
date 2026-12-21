@@ -1,27 +1,44 @@
 import type { ScanReport } from "../../shared/types";
 
-const IPV4_GLOBAL = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
+const IPV4_EXACT_WITH_PORT =
+  /^((?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d))(?::\d{1,5})?$/;
+const IPV4_GLOBAL_WITH_PORT =
+  /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?::\d{1,5})?\b/g;
 const PRIVATE_IPV4 = /^(?:10\.|127\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)/;
 const IPV6_GLOBAL = /\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b/gi;
 
 export function maskIpString(ip: string): string {
   if (!ip) return ip;
-  if (ip.includes(":")) {
-    const parts = ip.split(":");
-    return `${parts.slice(0, 2).join(":")}::/32 [redacted]`;
-  }
-  const octets = ip.split(".");
-  if (octets.length === 4) {
-    if (PRIVATE_IPV4.test(ip)) return "[REDACTED-LAN-IP]";
+  const trimmed = ip.trim();
+  if (!trimmed) return ip;
+
+  // Match IPv4 with optional :port BEFORE checking ':' for IPv6
+  const ipv4Match = trimmed.match(IPV4_EXACT_WITH_PORT);
+  if (ipv4Match) {
+    const addr = ipv4Match[1];
+    if (PRIVATE_IPV4.test(addr)) return "[REDACTED-LAN-IP]";
+    const octets = addr.split(".");
     return `${octets[0]}.${octets[1]}.${octets[2]}.0/24`;
   }
+
+  // Handle bracketed IPv6 with optional :port, e.g. [2001:db8::1]:54321
+  const bracketV6 = trimmed.match(/^\[([0-9a-f:]+)\](?::\d{1,5})?$/i);
+  const candidate = bracketV6 ? bracketV6[1] : trimmed;
+
+  if (candidate.includes(":")) {
+    const parts = candidate.split(":");
+    return `${parts.slice(0, 2).join(":")}::/32 [redacted]`;
+  }
+
   return "[REDACTED-IP]";
 }
 
 export function scrubFreeText(text: string, hostname?: string): string {
   let out = text
-    .replace(IPV4_GLOBAL, (match) => (PRIVATE_IPV4.test(match) ? "[REDACTED-LAN-IP]" : maskIpString(match)))
-    .replace(IPV6_GLOBAL, (match) => (match.includes("::") || match.split(":").length >= 3 ? "[REDACTED-IPV6]" : match));
+    .replace(IPV4_GLOBAL_WITH_PORT, (match) => maskIpString(match))
+    .replace(IPV6_GLOBAL, (match) =>
+      match.includes("::") || match.split(":").length >= 3 ? "[REDACTED-IPV6]" : match,
+    );
 
   if (hostname && hostname.trim().length >= 3) {
     const escaped = hostname.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -32,8 +49,8 @@ export function scrubFreeText(text: string, hostname?: string): string {
 }
 
 /**
- * Returns a deep-cloned ScanReport with public/private IPs and device hostname redacted
- * when `redact` is true. Never leaks OS usernames or Wi-Fi SSIDs regardless of flag.
+ * Returns a deep-cloned ScanReport with public/private IPs, device hostname, and proxy PAC URL
+ * redacted when `redact` is true. Never leaks OS usernames or Wi-Fi SSIDs regardless of flag.
  */
 export function sanitizeReportForExport(report: ScanReport, redact: boolean): ScanReport {
   const clone: ScanReport = JSON.parse(JSON.stringify(report));
@@ -73,7 +90,7 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
       clone.localClient.dnsServers = clone.localClient.dnsServers.map(maskIpString);
     }
     if (clone.localClient.proxyPacUrl) {
-      clone.localClient.proxyPacUrl = scrubFreeText(clone.localClient.proxyPacUrl, hostToScrub);
+      clone.localClient.proxyPacUrl = "[REDACTED-PAC-URL]";
     }
     if (clone.localClient.plugins) {
       for (const info of Object.values(clone.localClient.plugins)) {
@@ -88,7 +105,8 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
     ...c,
     summary: scrubFreeText(c.summary, hostToScrub),
     detail: c.detail ? scrubFreeText(c.detail, hostToScrub) : undefined,
-    target: PRIVATE_IPV4.test(c.target) ? "[REDACTED-LAN-IP]" : c.target,
+    remediation: c.remediation ? scrubFreeText(c.remediation, hostToScrub) : undefined,
+    target: scrubFreeText(c.target, hostToScrub),
   }));
 
   return clone;

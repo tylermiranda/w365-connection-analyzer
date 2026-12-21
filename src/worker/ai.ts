@@ -12,7 +12,14 @@ import type {
   ProtocolVerdict,
   TlsInspectionStatus,
 } from "../shared/types";
-import { isAllowedOrigin, jsonResponse, type WorkerEnv } from "./edge";
+import {
+  hasJsonContentType,
+  isAllowedOrigin,
+  jsonResponse,
+  normalizeRateLimitIp,
+  readRequestTextBounded,
+  type WorkerEnv,
+} from "./edge";
 import { sha256Hex } from "./sessions";
 import { extractCfGeo, recordTelemetryEvent } from "./telemetry";
 import {
@@ -29,6 +36,7 @@ export const OUTPUT_NEURONS_PER_M = 34868;
 export const MAX_OUTPUT_TOKENS = 450;
 export const MAX_QUESTION_CHARS = 220;
 const MAX_CHECKS_IN_SNAPSHOT = 35;
+const MAX_ANALYZE_BODY_BYTES = 24_576;
 const CACHE_TTL_SECONDS = 900;
 
 export type { TurnstileVerifier };
@@ -115,7 +123,7 @@ export function estimateNeurons(inputTokens: number, outputTokens: number): numb
 }
 
 export function estimateTokensFromText(text: string): number {
-  return Math.ceil(text.length / 4);
+  return Math.ceil(new TextEncoder().encode(text).byteLength / 2);
 }
 
 export function validateAndRenderSnapshot(
@@ -514,9 +522,34 @@ export async function handleAnalyze(
     );
   }
 
+  if (!hasJsonContentType(request)) {
+    track(null, "invalid_request");
+    return jsonResponse(
+      {
+        ok: false,
+        reason: "invalid_request",
+        message: "Content-Type must be application/json.",
+      } satisfies AiAnalyzeResponse,
+      415,
+    );
+  }
+
+  const bodyRes = await readRequestTextBounded(
+    request,
+    MAX_ANALYZE_BODY_BYTES,
+    "Analysis request payload exceeds 24 KB limit.",
+  );
+  if (!bodyRes.ok) {
+    track(null, "invalid_request");
+    return jsonResponse(
+      { ok: false, reason: "invalid_request", message: bodyRes.error } satisfies AiAnalyzeResponse,
+      bodyRes.status,
+    );
+  }
+
   let body: Partial<AiAnalyzeRequest> & { scanSummary?: unknown };
   try {
-    body = (await request.json()) as Partial<AiAnalyzeRequest> & { scanSummary?: unknown };
+    body = JSON.parse(bodyRes.text) as Partial<AiAnalyzeRequest> & { scanSummary?: unknown };
   } catch {
     return jsonResponse(
       { ok: false, reason: "invalid_request", message: "Invalid JSON body." } satisfies AiAnalyzeResponse,
@@ -629,7 +662,8 @@ export async function handleAnalyze(
   );
 
   const salt = env.IP_HASH_SALT ?? "w365check-default-salt";
-  const ipHash = await sha256Hex(`${salt}:${dayKey}:${remoteIp ?? "local"}`);
+  const rateIp = normalizeRateLimitIp(remoteIp);
+  const ipHash = await sha256Hex(`${salt}:${dayKey}:${rateIp}`);
   const shortIp = ipHash.slice(0, 24);
 
   const cooldownBucket = Math.floor(nowSec / cooldownSec);
@@ -764,28 +798,49 @@ export async function handleAnalyze(
     );
   }
 
-  const refundBoth = async (amount: number) => {
-    if (amount <= 0) return;
+  const adjustBoth = async (delta: number) => {
+    if (delta === 0) return;
+    if (delta < 0) {
+      const refundAmt = -delta;
+      await Promise.all([
+        env.DB.prepare(
+          `UPDATE ai_daily_usage
+           SET neurons_used = MAX(0, neurons_used - ?), updated_at = ?
+           WHERE day_utc = ?`,
+        )
+          .bind(refundAmt, nowSec, dayKey)
+          .run(),
+        env.DB.prepare(
+          `UPDATE ai_hourly_usage
+           SET neurons_used = MAX(0, neurons_used - ?), updated_at = ?
+           WHERE hour_utc = ?`,
+        )
+          .bind(refundAmt, nowSec, hourBucket)
+          .run(),
+      ]);
+      return;
+    }
     await Promise.all([
       env.DB.prepare(
         `UPDATE ai_daily_usage
-         SET neurons_used = MAX(0, neurons_used - ?), updated_at = ?
+         SET neurons_used = neurons_used + ?, updated_at = ?
          WHERE day_utc = ?`,
       )
-        .bind(amount, nowSec, dayKey)
+        .bind(delta, nowSec, dayKey)
         .run(),
       env.DB.prepare(
         `UPDATE ai_hourly_usage
-         SET neurons_used = MAX(0, neurons_used - ?), updated_at = ?
+         SET neurons_used = neurons_used + ?, updated_at = ?
          WHERE hour_utc = ?`,
       )
-        .bind(amount, nowSec, hourBucket)
+        .bind(delta, nowSec, hourBucket)
         .run(),
     ]);
   };
 
+  let aiResult: { response?: string; usage?: { prompt_tokens?: number; completion_tokens?: number } };
   try {
-    const aiResult = (await env.AI.run(WORKERS_AI_MODEL as keyof AiModels, {
+    aiResult = (await env.AI.run(WORKERS_AI_MODEL as keyof AiModels, {
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userMessage },
@@ -793,50 +848,9 @@ export async function handleAnalyze(
       max_tokens: MAX_OUTPUT_TOKENS,
       temperature: 0.15,
     })) as { response?: string; usage?: { prompt_tokens?: number; completion_tokens?: number } };
-
-    const content = typeof aiResult?.response === "string" ? aiResult.response.trim() : "";
-    if (!content) {
-      throw new Error("Empty model response");
-    }
-    if (/<\/?(verified_scan_data|user_question)>/i.test(content)) {
-      throw new Error("Unsafe delimiter echo in model response");
-    }
-
-    const actualInputTokens = aiResult.usage?.prompt_tokens ?? estimatedInputTokens;
-    const actualOutputTokens =
-      aiResult.usage?.completion_tokens ?? estimateTokensFromText(content);
-    const actualNeurons = estimateNeurons(actualInputTokens, actualOutputTokens);
-    const refund = Math.max(0, reservedNeurons - actualNeurons);
-    await refundBoth(refund);
-
-    await env.DB.prepare(
-      `INSERT INTO ai_response_cache (cache_key, mode, response_text, model, created_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(cache_key) DO UPDATE SET
-         response_text = excluded.response_text,
-         model = excluded.model,
-         created_at = excluded.created_at,
-         expires_at = excluded.expires_at`,
-    )
-      .bind(cacheKey, mode, content, WORKERS_AI_MODEL, nowSec, nowSec + CACHE_TTL_SECONDS)
-      .run();
-
-    const remainingPct = await getRemainingDailyPct(env.DB, dayKey, dailyCap);
-    track(mode, "ok");
-
-    return jsonResponse(
-      {
-        ok: true,
-        model: WORKERS_AI_MODEL,
-        content,
-        neuronsEstimated: actualNeurons,
-        budgetRemainingPct: remainingPct,
-        cached: false,
-      } satisfies AiAnalyzeResponse,
-      200,
-    );
   } catch {
-    await refundBoth(reservedNeurons);
+    // Full refund strictly when env.AI.run itself fails to invoke
+    await adjustBoth(-reservedNeurons);
     track(mode, "ai_unavailable");
     return jsonResponse(
       {
@@ -848,4 +862,53 @@ export async function handleAnalyze(
       503,
     );
   }
+
+  // Reconcile actual billed neurons (refund unused OR debit overrun) immediately after AI execution
+  const rawResponse = typeof aiResult?.response === "string" ? aiResult.response : "";
+  const actualInputTokens = aiResult.usage?.prompt_tokens ?? estimatedInputTokens;
+  const actualOutputTokens =
+    aiResult.usage?.completion_tokens ?? Math.max(1, estimateTokensFromText(rawResponse));
+  const actualNeurons = estimateNeurons(actualInputTokens, actualOutputTokens);
+  await adjustBoth(actualNeurons - reservedNeurons);
+
+  const content = rawResponse.trim();
+  if (!content || /<\/?(verified_scan_data|user_question)>/i.test(content)) {
+    track(mode, "ai_unavailable");
+    return jsonResponse(
+      {
+        ok: false,
+        reason: "ai_unavailable",
+        message: "Workers AI returned an unusable response. Use the copyable prompt below or retry in a moment.",
+        fallbackPrompt,
+      } satisfies AiAnalyzeResponse,
+      503,
+    );
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO ai_response_cache (cache_key, mode, response_text, model, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       response_text = excluded.response_text,
+       model = excluded.model,
+       created_at = excluded.created_at,
+       expires_at = excluded.expires_at`,
+  )
+    .bind(cacheKey, mode, content, WORKERS_AI_MODEL, nowSec, nowSec + CACHE_TTL_SECONDS)
+    .run();
+
+  const remainingPct = await getRemainingDailyPct(env.DB, dayKey, dailyCap);
+  track(mode, "ok");
+
+  return jsonResponse(
+    {
+      ok: true,
+      model: WORKERS_AI_MODEL,
+      content,
+      neuronsEstimated: actualNeurons,
+      budgetRemainingPct: remainingPct,
+      cached: false,
+    } satisfies AiAnalyzeResponse,
+    200,
+  );
 }

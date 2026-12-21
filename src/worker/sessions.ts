@@ -1,9 +1,46 @@
 import type { SessionCreateResponse, SessionGetResponse } from "../shared/types";
-import { jsonResponse, timingSafeEqual, type WorkerEnv } from "./edge";
+import {
+  jsonResponse,
+  normalizeRateLimitIp,
+  readRequestTextBounded,
+  timingSafeEqual,
+  type WorkerEnv,
+} from "./edge";
 import { extractCfGeo, recordTelemetryEvent } from "./telemetry";
 
 const MAX_PAYLOAD_BYTES = 262_144; // 256 KB strict cap
 const SESSION_ID_PATTERN = /^[a-f0-9]{16,64}$/i;
+const DEFAULT_MAX_ACTIVE_SESSIONS = 500;
+const DEFAULT_SESSION_CREATE_PER_HOUR = 30;
+const DEFAULT_SESSION_UPLOAD_PER_HOUR = 60;
+
+function utcDayKey(now = new Date()): string {
+  return now.toISOString().slice(0, 10);
+}
+
+function utcHourBucket(now = new Date()): string {
+  return now.toISOString().slice(0, 13);
+}
+
+async function incrementRateBucket(
+  db: D1Database,
+  key: string,
+  expiresAt: number,
+): Promise<number> {
+  await db
+    .prepare(
+      `INSERT INTO rate_limits (bucket_key, count, expires_at)
+       VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1`,
+    )
+    .bind(key, expiresAt)
+    .run();
+  const row = await db
+    .prepare(`SELECT count FROM rate_limits WHERE bucket_key = ?`)
+    .bind(key)
+    .first<{ count: number }>();
+  return row?.count ?? 1;
+}
 
 export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
@@ -42,6 +79,47 @@ export async function handleCreateSession(
   );
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresAtSec = nowSec + ttlSec;
+
+  // Per-network hourly rate limit (zero raw IP persisted; IPv6 normalized to /64)
+  const createLimitPerHour = Math.max(
+    1,
+    Number.parseInt(
+      env.SESSION_CREATE_RATE_LIMIT_PER_HOUR ?? String(DEFAULT_SESSION_CREATE_PER_HOUR),
+      10,
+    ) || DEFAULT_SESSION_CREATE_PER_HOUR,
+  );
+  const salt = env.IP_HASH_SALT ?? "w365check-default-salt";
+  const normalizedIp = normalizeRateLimitIp(request?.headers.get("CF-Connecting-IP") ?? null);
+  const ipHash = await sha256Hex(`${salt}:${utcDayKey()}:${normalizedIp}`);
+  const createCount = await incrementRateBucket(
+    env.DB,
+    `sess_cr:${utcHourBucket()}:${ipHash.slice(0, 24)}`,
+    nowSec + 3700,
+  );
+  if (createCount > createLimitPerHour) {
+    return jsonResponse(
+      { ok: false, error: "Too many session requests from this network. Please try again later." },
+      429,
+    );
+  }
+
+  // Global active session cap to prevent D1 storage exhaustion
+  const maxActiveSessions = Math.max(
+    1,
+    Number.parseInt(env.MAX_ACTIVE_SESSIONS ?? String(DEFAULT_MAX_ACTIVE_SESSIONS), 10) ||
+      DEFAULT_MAX_ACTIVE_SESSIONS,
+  );
+  const activeRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS count FROM sessions WHERE expires_at > ?`,
+  )
+    .bind(nowSec)
+    .first<{ count: number }>();
+  if ((activeRow?.count ?? 0) >= maxActiveSessions) {
+    return jsonResponse(
+      { ok: false, error: "Too many active upload sessions. Please retry shortly." },
+      503,
+    );
+  }
 
   const sessionId = randomHex(12); // 24 hex chars
   const writeToken = randomHex(20); // 40 hex chars
@@ -86,15 +164,57 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Missing write token." }, 403);
   }
 
-  const contentLength = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10);
-  if (Number.isFinite(contentLength) && contentLength > MAX_PAYLOAD_BYTES) {
-    return jsonResponse({ ok: false, error: "Payload exceeds 256 KB limit." }, 413);
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // Per-network hourly upload rate limit BEFORE reading body or hitting sessions
+  const uploadLimitPerHour = Math.max(
+    1,
+    Number.parseInt(
+      env.SESSION_UPLOAD_RATE_LIMIT_PER_HOUR ?? String(DEFAULT_SESSION_UPLOAD_PER_HOUR),
+      10,
+    ) || DEFAULT_SESSION_UPLOAD_PER_HOUR,
+  );
+  const salt = env.IP_HASH_SALT ?? "w365check-default-salt";
+  const normalizedIp = normalizeRateLimitIp(request.headers.get("CF-Connecting-IP"));
+  const ipHash = await sha256Hex(`${salt}:${utcDayKey()}:${normalizedIp}`);
+  const uploadCount = await incrementRateBucket(
+    env.DB,
+    `sess_up:${utcHourBucket()}:${ipHash.slice(0, 24)}`,
+    nowSec + 3700,
+  );
+  if (uploadCount > uploadLimitPerHour) {
+    return jsonResponse({ ok: false, error: "Upload rate limit exceeded." }, 429);
   }
 
-  const rawText = await request.text();
-  if (new TextEncoder().encode(rawText).byteLength > MAX_PAYLOAD_BYTES) {
-    return jsonResponse({ ok: false, error: "Payload exceeds 256 KB limit." }, 413);
+  // Authenticate session existence, pending status, and write token BEFORE buffering body
+  const existing = await env.DB.prepare(
+    `SELECT id, write_token_hash, status, expires_at FROM sessions WHERE id = ?`,
+  )
+    .bind(sessionId)
+    .first<{ id: string; write_token_hash: string; status: "pending" | "ready"; expires_at: number }>();
+
+  if (!existing || existing.expires_at <= nowSec) {
+    return jsonResponse({ ok: false, error: "Session not found or expired." }, 404);
   }
+
+  const providedHash = await sha256Hex(token);
+  if (!timingSafeEqual(providedHash, existing.write_token_hash)) {
+    return jsonResponse({ ok: false, error: "Invalid write token." }, 403);
+  }
+
+  if (existing.status !== "pending") {
+    return jsonResponse({ ok: false, error: "Session already uploaded." }, 409);
+  }
+
+  const bodyRes = await readRequestTextBounded(
+    request,
+    MAX_PAYLOAD_BYTES,
+    "Payload exceeds 256 KB limit.",
+  );
+  if (!bodyRes.ok) {
+    return jsonResponse({ ok: false, error: bodyRes.error }, bodyRes.status);
+  }
+  const rawText = bodyRes.text;
 
   let parsed: unknown;
   try {
@@ -107,27 +227,16 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Payload must be a JSON object." }, 400);
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  const existing = await env.DB.prepare(
-    `SELECT id, write_token_hash, expires_at FROM sessions WHERE id = ?`,
-  )
-    .bind(sessionId)
-    .first<{ id: string; write_token_hash: string; expires_at: number }>();
-
-  if (!existing || existing.expires_at <= nowSec) {
-    return jsonResponse({ ok: false, error: "Session not found or expired." }, 404);
-  }
-
-  const providedHash = await sha256Hex(token);
-  if (!timingSafeEqual(providedHash, existing.write_token_hash)) {
-    return jsonResponse({ ok: false, error: "Invalid write token." }, 403);
-  }
-
-  await env.DB.prepare(
-    `UPDATE sessions SET status = 'ready', payload_json = ? WHERE id = ? AND expires_at > ?`,
+  const updateRes = await env.DB.prepare(
+    `UPDATE sessions SET status = 'ready', payload_json = ?
+     WHERE id = ? AND status = 'pending' AND expires_at > ?`,
   )
     .bind(rawText, sessionId, nowSec)
     .run();
+
+  if ((updateRes.meta?.changes ?? 0) === 0) {
+    return jsonResponse({ ok: false, error: "Session already uploaded or expired." }, 409);
+  }
 
   return jsonResponse({ ok: true, status: "ready" }, 200);
 }

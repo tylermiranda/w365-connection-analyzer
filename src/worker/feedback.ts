@@ -7,7 +7,14 @@ import type {
   OsFamily,
   ProtocolProfile,
 } from "../shared/types";
-import { isAllowedOrigin, jsonResponse, type WorkerEnv } from "./edge";
+import {
+  hasJsonContentType,
+  isAllowedOrigin,
+  jsonResponse,
+  normalizeRateLimitIp,
+  readRequestTextBounded,
+  type WorkerEnv,
+} from "./edge";
 import { sha256Hex } from "./sessions";
 import { extractCfGeo, recordTelemetryEvent } from "./telemetry";
 import {
@@ -168,21 +175,25 @@ export async function handleFeedback(
     );
   }
 
-  const contentLength = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10);
-  if (Number.isFinite(contentLength) && contentLength > MAX_FEEDBACK_BYTES) {
+  if (!hasJsonContentType(request)) {
     return jsonResponse(
-      { ok: false, reason: "invalid_request", message: "Submission payload is too large." } satisfies FeedbackResponse,
-      413,
+      { ok: false, reason: "invalid_request", message: "Content-Type must be application/json." } satisfies FeedbackResponse,
+      415,
     );
   }
 
-  const rawText = await request.text();
-  if (new TextEncoder().encode(rawText).byteLength > MAX_FEEDBACK_BYTES) {
+  const bodyRes = await readRequestTextBounded(
+    request,
+    MAX_FEEDBACK_BYTES,
+    "Submission payload is too large.",
+  );
+  if (!bodyRes.ok) {
     return jsonResponse(
-      { ok: false, reason: "invalid_request", message: "Submission payload is too large." } satisfies FeedbackResponse,
-      413,
+      { ok: false, reason: "invalid_request", message: bodyRes.error } satisfies FeedbackResponse,
+      bodyRes.status,
     );
   }
+  const rawText = bodyRes.text;
 
   let body: Partial<FeedbackRequest>;
   try {
@@ -285,7 +296,8 @@ export async function handleFeedback(
   const dayKey = now.toISOString().slice(0, 10);
   const hourBucket = now.toISOString().slice(0, 13);
   const salt = env.IP_HASH_SALT ?? "w365check-default-salt";
-  const ipHash = await sha256Hex(`${salt}:${dayKey}:${remoteIp ?? "local"}`);
+  const rateIp = normalizeRateLimitIp(remoteIp);
+  const ipHash = await sha256Hex(`${salt}:${dayKey}:${rateIp}`);
   const shortIp = ipHash.slice(0, 24);
 
   const hourCount = await incrementRateBucket(env.DB, `fb_hr:${hourBucket}:${shortIp}`, nowSec + 3700);

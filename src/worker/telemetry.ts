@@ -10,7 +10,15 @@ import type {
   TelemetryEventType,
   UdpProbeState,
 } from "../shared/types";
-import { isAllowedOrigin, jsonResponse, timingSafeEqual, type WorkerEnv } from "./edge";
+import {
+  hasJsonContentType,
+  isAllowedOrigin,
+  jsonResponse,
+  normalizeRateLimitIp,
+  readRequestTextBounded,
+  timingSafeEqual,
+  type WorkerEnv,
+} from "./edge";
 import { sha256Hex } from "./sessions";
 
 const MAX_TELEMETRY_BYTES = 8_192;
@@ -128,15 +136,19 @@ export async function handleTelemetry(request: Request, env: WorkerEnv): Promise
     return jsonResponse({ ok: false, error: "Forbidden origin." }, 403);
   }
 
-  const contentLength = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10);
-  if (Number.isFinite(contentLength) && contentLength > MAX_TELEMETRY_BYTES) {
-    return jsonResponse({ ok: false, error: "Telemetry payload too large." }, 413);
+  if (!hasJsonContentType(request)) {
+    return jsonResponse({ ok: false, error: "Content-Type must be application/json." }, 415);
   }
 
-  const rawText = await request.text();
-  if (new TextEncoder().encode(rawText).byteLength > MAX_TELEMETRY_BYTES) {
-    return jsonResponse({ ok: false, error: "Telemetry payload too large." }, 413);
+  const bodyRes = await readRequestTextBounded(
+    request,
+    MAX_TELEMETRY_BYTES,
+    "Telemetry payload too large.",
+  );
+  if (!bodyRes.ok) {
+    return jsonResponse({ ok: false, error: bodyRes.error }, bodyRes.status);
   }
+  const rawText = bodyRes.text;
 
   let body: TelemetryEventRequest;
   try {
@@ -153,7 +165,7 @@ export async function handleTelemetry(request: Request, env: WorkerEnv): Promise
   const nowSec = Math.floor(Date.now() / 1000);
   const dayUtc = utcDayKey();
   const hourBucket = utcHourBucket();
-  const remoteIp = request.headers.get("CF-Connecting-IP") ?? "local";
+  const remoteIp = normalizeRateLimitIp(request.headers.get("CF-Connecting-IP"));
   const salt = env.IP_HASH_SALT ?? "w365check-default-salt";
   const ipHash = await sha256Hex(`${salt}:${dayUtc}:${remoteIp}`);
   const rateKey = `tel_hr:${hourBucket}:${ipHash.slice(0, 24)}`;

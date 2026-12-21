@@ -39,11 +39,12 @@ export const verifyTurnstileToken: TurnstileVerifier = async (
 
   // Bind verified Turnstile token strictly to our expected hostname and action in production
   if (secret !== CLOUDFLARE_DUMMY_SECRET) {
-    if (expectedHostname) {
-      const actual = (data.hostname ?? "").toLowerCase();
-      if (!actual || actual !== expectedHostname.toLowerCase()) {
-        return false;
-      }
+    if (!expectedHostname) {
+      return false;
+    }
+    const actual = (data.hostname ?? "").toLowerCase();
+    if (!actual || actual !== expectedHostname.toLowerCase()) {
+      return false;
     }
     if (expectedAction) {
       if (!data.action || data.action !== expectedAction) {
