@@ -1,19 +1,22 @@
-# Todo: Move `/stats` Behind Cloudflare Access & Remove Token Password
+# Todo: Post-Browser-Scan Deep Scan Prompt Modal
 
-- [x] Phase 1: Add WebCrypto RS256 Cloudflare Access JWT verification (`src/worker/access.ts`), update `WorkerEnv` (`src/worker/edge.ts`) and `handleStats` (`src/worker/telemetry.ts`)
-- [x] Phase 2: Remove token password gate & `sessionStorage` unlock form from `src/client/ui/stats-page.ts`, add `/stats/` route support in `src/client/main.ts`, add `no-store`/`noindex` headers in `public/_headers`, update `.dev.vars.example`
-- [x] Phase 3: Expand `tests/worker.test.ts` with real WebCrypto RS256 JWT tests (user + service token, JWKS key rotation, invalid claims/signature, fail-closed 503, strict localhost dev bypass) and verify `typecheck`, `test`, and `build`
-- [x] Phase 4: Provision Cloudflare Access self-hosted app `W365 Check Stats` (`w365check.tylermiranda.com/stats` + `w365check.tylermiranda.com/api/stats`) with `Allow Tyler` + `Allow OpenBot Service Token` policies; upload `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` as Worker secrets
-- [x] Phase 5: Deploy `w365check` Worker + Static Assets and delete legacy `STATS_ADMIN_TOKEN` secret
-- [x] Phase 6: Update Tower `W365 Issues` desk (`.env.w365-issues`, `AGENTS.md`, `CLAUDE.md`) and verify live unauth redirects (`302`), public routes (`200`), and service-token `/api/stats` (`200`)
+- [x] Phase 1: Create `src/client/ui/deep-scan-modal.ts` with gating/persistence helpers (`shouldOpenDeepScanPrompt`, `isDeepScanPromptSuppressed`, `markDeepScanPromptSuppressed`) and `renderDeepScanDialogInner` featuring:
+  - Plain-English pitch explaining what browser scans cannot see (raw UDP 3478/443, SSL/TLS inspection, Path MTU, gateway RTT, local VDI clients & plugins)
+  - Honest "we get it" transparency disclaimer reassuring users nothing nefarious is happening, with a 4-point plain-English summary of exactly what the script does and never touches
+  - Inline **"Show exact script source"** toggle that fetches and displays the live `/scripts/w365check.ps1` or `/scripts/w365check.sh` file, plus its SHA-256 hash and direct GitHub source link
+  - OS tabs (`Windows .ps1` / `macOS .sh`), copyable one-liner with 15-minute live-upload token, collapsible `Download & verify first` option, live listening indicator, and a `Don't ask again after browser scans` checkbox
+- [x] Phase 2: Add modal styles (`dialog.deep-scan-dialog`, `.deep-scan-trust`, `.deep-scan-facts`, responsive rules, light/dark tokens) in `src/client/styles/main.css`
+- [x] Phase 3: Wire the `<dialog id="deep-scan-dialog">` lifecycle into `src/client/main.ts`:
+  - Auto-open after `runBrowserCheck()` finishes when eligible (no local/host script results merged yet, not suppressed, no other dialog open)
+  - Sync OS tab, source loading, command copy, session minting, and auto-close when live script results merge
+  - Keep existing right-rail Deep Local Script panel and walkthrough untouched and in sync
+- [x] Phase 4: Add unit tests in `tests/deep-scan-modal.test.ts` covering gating rules, storage error handling, OS switching, script source preview, SHA-256/GitHub links, and escaping
+- [x] Phase 5: Run `npm run typecheck`, `npm test`, `npm run build`, and verify the live post-scan modal flow (light/dark, expanded script source, copy, dismiss, "don't ask again") in a browser
 
 ## Review
-- **Automated checks**: `npm run typecheck`, `npm test` (3 files, 51 tests passed), `npm run build` all green. Zero `STATS_ADMIN_TOKEN` references left in `src/`, `tests/`, or `.dev.vars.example`.
-- **Cloudflare Access App**: `W365 Check Stats` (`7933c07b-a0b3-4e4d-9cd0-31d482aa18fa`), destinations `w365check.tylermiranda.com/stats` & `w365check.tylermiranda.com/api/stats`, policies `Allow Tyler` (`tyler.miranda@gmail.com`) and `Allow OpenBot Service Token` (`e16b1a92-200a-42f4-a0c8-d1112361e723`).
-- **Live deploy**: Worker `w365check` version `3e8e878b-935b-41fc-8cb6-8034623c4923`; secrets `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` active; `STATS_ADMIN_TOKEN` deleted.
-- **Live smoke verification**:
-  - `GET https://w365check.tylermiranda.com/stats` (unauth) -> `302` to `miranda.cloudflareaccess.com`
-  - `GET https://w365check.tylermiranda.com/api/stats?days=7` (unauth) -> `302` to `miranda.cloudflareaccess.com`
-  - `GET /`, `/api/health`, `/scripts/w365check.ps1` -> `200`
-  - `GET https://w365check.tylermiranda.com/api/stats?days=7` with Tower `CF-Access-Client-Id` + `CF-Access-Client-Secret` -> `200` valid JSON
-- **Follow-up note**: Update OpenBot routine `w365-weekly-stats-digest` instruction via OpenBot UI/tool (`openbot.update_routine`) to swap its step 2 curl snippet from `Bearer $STATS_ADMIN_TOKEN` to `CF-Access-Client-Id` / `CF-Access-Client-Secret` (desk `AGENTS.md`/`CLAUDE.md` and `.env.w365-issues` are already updated).
+- **Automated checks**: `npm run typecheck`, `npm test` (4 files, 59 tests passed including 8 new modal tests), and `npm run build` all green.
+- **Browser E2E & visual QA**: Verified against live Vite dev server in Chrome (1280×860, light + dark themes):
+  - Modal auto-opens right after browser scan finishes with zero vertical clipping (`scrollHeight === clientHeight === 777`).
+  - "Show exact script" loads live `/scripts/w365check.sh` & `/scripts/w365check.ps1` inline with full SHA-256 checksum and GitHub source link, and switches live when changing OS tabs.
+  - "Don't ask again after browser scans" persists `w365check-deep-scan-prompt-v1 = "suppressed"` and prevents reopening on subsequent browser scans.
+  - Zero page errors; existing right-rail Deep Local Script panel and walkthrough remain intact and synced.

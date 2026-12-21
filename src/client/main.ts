@@ -50,6 +50,12 @@ import {
   renderCompanionCard,
   type CompanionUiState,
 } from "./ui/companion-panel";
+import {
+  markDeepScanPromptSuppressed,
+  renderDeepScanDialogInner,
+  shouldOpenDeepScanPrompt,
+  type DeepScanPromptUiState,
+} from "./ui/deep-scan-modal";
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
 import { renderVerdictAndSchematic } from "./ui/path-map";
 import { mountStatsPage } from "./ui/stats-page";
@@ -75,6 +81,7 @@ interface AppState {
   expandedCheckId: string | null;
   turnstileSiteKey: string;
   companion: CompanionUiState;
+  deepScanPrompt: DeepScanPromptUiState;
   ai: AiUiState;
   feedback: FeedbackUiState;
   tipAmount: TipAmountOption;
@@ -110,6 +117,12 @@ const state: AppState = {
     sourceCode: null,
     showOneLiner: false,
   },
+  deepScanPrompt: {
+    open: false,
+    showSource: false,
+    dontAskAgain: false,
+    copiedTarget: null,
+  },
   ai: {
     tab: "summary",
     loading: false,
@@ -137,6 +150,7 @@ const state: AppState = {
 
 let pollTimer: number | null = null;
 let toastTimer: number | null = null;
+let deepScanCopiedTimer: number | null = null;
 let clientErrorsSent = 0;
 const turnstileWidgets = new Map<string, string>();
 const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
@@ -384,6 +398,13 @@ async function runBrowserCheck() {
 
   // Ensure a fresh session token is ready and listening if the user runs the local script next
   void ensureCompanionSession({ startPolling: true });
+
+  const hasOpenDialog = Boolean(
+    document.querySelector("dialog[open]") || walkthrough.isActive(),
+  );
+  if (shouldOpenDeepScanPrompt(state.report, getSafeStorage(), { hasOpenDialog })) {
+    openDeepScanDialog();
+  }
 }
 
 async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: boolean }) {
@@ -397,6 +418,9 @@ async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: bo
     state.companion.polling = shouldPoll;
     state.companion.mergedNotice = null;
     render();
+    if (state.deepScanPrompt.open) {
+      syncDeepScanDialog(false);
+    }
     if (shouldPoll) {
       startSessionPolling(session.sessionId);
     }
@@ -424,6 +448,9 @@ async function ensureCompanionSession(opts?: { startPolling?: boolean }) {
   if (shouldPoll && !state.companion.polling) {
     state.companion.polling = true;
     render();
+    if (state.deepScanPrompt.open) {
+      syncDeepScanDialog(false);
+    }
     startSessionPolling(existing.sessionId);
   }
 }
@@ -446,6 +473,9 @@ function startSessionPolling(sessionId: string) {
         setReport(merged);
         state.companion.mergedNotice = `Merged ${incoming.checks.length} deep local checks live from your script.`;
         state.companion.session = null;
+        if (state.deepScanPrompt.open) {
+          closeDeepScanDialog();
+        }
         render();
         showToast("Deep local script results merged live!");
 
@@ -483,20 +513,32 @@ function stopSessionPolling() {
   }
   state.companion.polling = false;
   render();
+  if (state.deepScanPrompt.open) {
+    syncDeepScanDialog(false);
+  }
 }
 
 async function loadStaticScriptSource() {
+  const requestedOs = state.companion.osTab;
   const path =
-    state.companion.osTab === "windows" ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
+    requestedOs === "windows" ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
   state.companion.sourceCode = "Loading static script source...";
   render();
+  if (state.deepScanPrompt.open) {
+    syncDeepScanDialog(false);
+  }
   try {
     const res = await fetch(path, { cache: "no-store" });
+    if (state.companion.osTab !== requestedOs) return;
     state.companion.sourceCode = res.ok ? await res.text() : "Could not load script source.";
   } catch {
+    if (state.companion.osTab !== requestedOs) return;
     state.companion.sourceCode = "Could not load script source.";
   }
   render();
+  if (state.deepScanPrompt.open) {
+    syncDeepScanDialog(false);
+  }
 }
 
 async function obtainTurnstileToken(
@@ -1086,7 +1128,8 @@ function wireEvents() {
   document.querySelectorAll<HTMLButtonElement>("[data-script-os]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.companion.osTab = btn.dataset.scriptOs as "windows" | "macos";
-      if (state.companion.showSource) {
+      state.companion.sourceCode = null;
+      if (state.companion.showSource || state.deepScanPrompt.showSource) {
         void loadStaticScriptSource();
       } else {
         render();
@@ -1290,6 +1333,187 @@ function wireEvents() {
 function getRedactedFeedbackSummary(): string {
   if (!state.report || !state.analysis) return "";
   return buildItMarkdownSummary(state.report, state.analysis, true).slice(0, 5800);
+}
+
+function getOrCreateDeepScanDialog(): HTMLDialogElement {
+  let dlg = document.getElementById("deep-scan-dialog") as HTMLDialogElement | null;
+  if (!dlg) {
+    dlg = document.createElement("dialog");
+    dlg.id = "deep-scan-dialog";
+    dlg.className = "privacy-dialog deep-scan-dialog";
+    dlg.setAttribute("aria-labelledby", "deep-scan-title");
+    document.body.appendChild(dlg);
+  }
+  return dlg;
+}
+
+function openDeepScanDialog() {
+  state.deepScanPrompt.open = true;
+  state.deepScanPrompt.showSource = false;
+  state.deepScanPrompt.dontAskAgain = false;
+  state.deepScanPrompt.copiedTarget = null;
+  syncDeepScanDialog(true);
+}
+
+function closeDeepScanDialog() {
+  if (state.deepScanPrompt.dontAskAgain) {
+    markDeepScanPromptSuppressed(getSafeStorage(), true);
+  }
+  state.deepScanPrompt.open = false;
+  state.deepScanPrompt.copiedTarget = null;
+  if (deepScanCopiedTimer) {
+    window.clearTimeout(deepScanCopiedTimer);
+    deepScanCopiedTimer = null;
+  }
+  const dlg = document.getElementById("deep-scan-dialog") as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+}
+
+function syncDeepScanDialog(ensureOpen: boolean) {
+  const dlg = getOrCreateDeepScanDialog();
+  const prevScrollTop = dlg.scrollTop;
+  const prevManualOpen = Boolean(
+    dlg.querySelector<HTMLDetailsElement>(".deep-scan-manual")?.open,
+  );
+
+  dlg.innerHTML = renderDeepScanDialogInner(
+    state.deepScanPrompt,
+    state.companion,
+    state.profile,
+    state.workspaceFqdn,
+    state.netscalerFqdn,
+  );
+
+  if (prevManualOpen) {
+    const manualDetails = dlg.querySelector<HTMLDetailsElement>(".deep-scan-manual");
+    if (manualDetails) manualDetails.open = true;
+  }
+
+  if (ensureOpen && !dlg.open) {
+    dlg.showModal();
+  }
+  dlg.scrollTop = prevScrollTop;
+
+  dlg.oncancel = (e) => {
+    e.preventDefault();
+    closeDeepScanDialog();
+  };
+
+  dlg.onclick = (e) => {
+    if (e.target === dlg) {
+      closeDeepScanDialog();
+    }
+  };
+
+  dlg.querySelector("#btn-close-deep-scan")?.addEventListener("click", closeDeepScanDialog);
+  dlg.querySelector("#btn-deep-scan-later")?.addEventListener("click", closeDeepScanDialog);
+
+  dlg.querySelector<HTMLInputElement>("#deep-scan-dont-ask")?.addEventListener("change", (e) => {
+    state.deepScanPrompt.dontAskAgain = (e.target as HTMLInputElement).checked;
+  });
+
+  dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-os]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextOs = btn.dataset.deepScanOs as "windows" | "macos";
+      if (state.companion.osTab === nextOs) return;
+      state.companion.osTab = nextOs;
+      state.companion.sourceCode = null;
+      state.deepScanPrompt.copiedTarget = null;
+      if (state.deepScanPrompt.showSource || state.companion.showSource) {
+        void loadStaticScriptSource();
+      } else {
+        render();
+        syncDeepScanDialog(false);
+      }
+    });
+  });
+
+  dlg.querySelector("#btn-deep-scan-toggle-source")?.addEventListener("click", () => {
+    state.deepScanPrompt.showSource = !state.deepScanPrompt.showSource;
+    if (
+      state.deepScanPrompt.showSource &&
+      (!state.companion.sourceCode ||
+        state.companion.sourceCode === "Could not load script source.")
+    ) {
+      void loadStaticScriptSource();
+    } else {
+      syncDeepScanDialog(false);
+    }
+  });
+
+  const flashCopied = (target: "one-liner" | "manual") => {
+    state.deepScanPrompt.copiedTarget = target;
+    syncDeepScanDialog(false);
+    if (deepScanCopiedTimer) window.clearTimeout(deepScanCopiedTimer);
+    deepScanCopiedTimer = window.setTimeout(() => {
+      state.deepScanPrompt.copiedTarget = null;
+      if (state.deepScanPrompt.open) {
+        syncDeepScanDialog(false);
+      }
+    }, 2400);
+  };
+
+  dlg.querySelector("#btn-deep-scan-copy")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
+    await ensureCompanionSession({ startPolling: true });
+    const cmd = buildHomeOneLiner(
+      state.companion.osTab,
+      state.companion.session,
+      state.profile,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
+      state.companion.selectedPlugins,
+    );
+    try {
+      await navigator.clipboard.writeText(cmd);
+      flashCopied("one-liner");
+    } catch {
+      showToast("Could not access clipboard. Select and copy the command manually.");
+    }
+  });
+
+  dlg.querySelector("#btn-deep-scan-copy-manual")?.addEventListener("click", async () => {
+    const fqdnCheck = validateCustomFqdnInputs();
+    if (!fqdnCheck.ok) {
+      state.customError = fqdnCheck.error;
+      render();
+      showToast(fqdnCheck.error);
+      return;
+    }
+    state.customError = null;
+    state.workspaceFqdn = fqdnCheck.workspaceFqdn;
+    state.netscalerFqdn = fqdnCheck.netscalerFqdn;
+    await ensureCompanionSession({ startPolling: true });
+    const cmd = buildCompanionCommand(
+      state.companion.osTab,
+      state.companion.session,
+      state.profile,
+      fqdnCheck.workspaceFqdn,
+      fqdnCheck.netscalerFqdn,
+      state.companion.selectedPlugins,
+    );
+    try {
+      await navigator.clipboard.writeText(cmd);
+      flashCopied("manual");
+    } catch {
+      showToast("Could not access clipboard. Select and copy the command manually.");
+    }
+  });
+
+  const handleManualSelectionCopy = () => {
+    void ensureCompanionSession({ startPolling: true });
+  };
+  dlg.querySelector("#deep-scan-cmd-text")?.addEventListener("copy", handleManualSelectionCopy);
+  dlg.querySelector("#deep-scan-manual-cmd-text")?.addEventListener("copy", handleManualSelectionCopy);
 }
 
 function closeFeedbackDialog() {
