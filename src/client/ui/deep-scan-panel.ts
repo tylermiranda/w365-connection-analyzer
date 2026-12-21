@@ -44,7 +44,7 @@ export function hasDeepLocalData(report: ScanReport | null): boolean {
   ) {
     return true;
   }
-  if (report.localClient) return true;
+  if (report.localClient || report.hostClient) return true;
   return report.checks.some((c) => c.origin !== "browser");
 }
 
@@ -626,28 +626,240 @@ function renderClientsPluginsPillar(report: ScanReport): string {
   `;
 }
 
-function renderHostModeStrip(report: ScanReport): string {
+function hostRoleLabel(hostType: string | undefined): string {
+  if (hostType === "citrix_vda") return "Citrix VDA";
+  if (hostType === "w365_cloud_pc") return "Windows 365 Cloud PC";
+  if (hostType === "avd") return "Azure Virtual Desktop";
+  return "Cloud PC / VDA Host";
+}
+
+function renderHostModeStrip(report: ScanReport, opts?: { standalone?: boolean }): string {
   const hostChecks = report.checks.filter((c) => c.hostOnly);
-  if (hostChecks.length === 0) return "";
+  const hc = report.hostClient ?? null;
+
+  if (hostChecks.length === 0 && !hc) {
+    return `
+      <div class="host-upsell-strip">
+        <div class="host-upsell-copy">
+          <strong>Want end-to-end verification?</strong>
+          <span>Run the <code class="mono">-HostMode</code> one-liner inside your Cloud PC or Citrix VDA using the same 15-min token.</span>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-open-host-tab">Cloud PC / VDA Check &rarr;</button>
+      </div>
+    `;
+  }
+
+  const passCount = hostChecks.filter((c) => c.status === "pass").length;
+  const totalCount = hostChecks.length;
+
+  // Pillar 1: Host Outbound Network
+  const netStatuses: PillarStatus[] = [];
+  const netRows: string[] = [];
+
+  const directTls = hostChecks.filter((c) => c.tlsInspection === "direct");
+  const inspectedTls = hostChecks.filter((c) => c.tlsInspection === "inspected");
+  if (directTls.length > 0 || inspectedTls.length > 0) {
+    const tlsSt: PillarStatus = inspectedTls.length > 0 ? "fail" : "pass";
+    netStatuses.push(tlsSt);
+    const tlsText =
+      inspectedTls.length > 0
+        ? `${inspectedTls.length} Inspected (MITM)`
+        : `${directTls.length} / ${directTls.length} Direct TLS`;
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Host TLS Inspection</span>
+        <span class="sc-val sc-inline-val ${tlsSt} mono">${checkIconSvg(tlsSt)}${escapeHtml(tlsText)}</span>
+      </div>
+    `);
+  }
+
+  const hostW365Udp = hostChecks.find((c) => c.id === "C-W365-SHORTPATH-UDP");
+  if (hostW365Udp) {
+    const st = checkStatusToPillar(hostW365Udp.status);
+    netStatuses.push(st);
+    const ms = finiteOrNull(hostW365Udp.latencyMs);
+    const val = st === "pass" ? `${ms !== null ? `${ms} ms ` : ""}Direct UDP` : "TCP 443 Fallback";
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">W365 Shortpath UDP 3478</span>
+        <span class="sc-val sc-inline-val ${st} mono">${checkIconSvg(st)}${escapeHtml(val)}</span>
+      </div>
+    `);
+  }
+
+  const hostCtxEdt = hostChecks.find((c) => c.id === "C-CTX-EDT-UDP443");
+  if (hostCtxEdt) {
+    const st = checkStatusToPillar(hostCtxEdt.status);
+    netStatuses.push(st);
+    const ms = finiteOrNull(hostCtxEdt.latencyMs);
+    const val = st === "pass" ? `${ms !== null ? `${ms} ms ` : ""}DTLS 1.2` : "TCP 443 Fallback";
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Citrix EDT UDP 443</span>
+        <span class="sc-val sc-inline-val ${st} mono">${checkIconSvg(st)}${escapeHtml(val)}</span>
+      </div>
+    `);
+  }
+
+  const hostRegCheck = hostChecks.find((c) => c.id === "C-CTX-REG-TLS");
+  if (hostRegCheck) {
+    const st = checkStatusToPillar(hostRegCheck.status);
+    netStatuses.push(st);
+    const ms = finiteOrNull(hostRegCheck.latencyMs);
+    const val = st === "pass" ? `${ms !== null ? `${ms} ms ` : ""}Reachable` : hostRegCheck.status.toUpperCase();
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">VDA Reg (reg.c.nssvc.net)</span>
+        <span class="sc-val sc-inline-val ${st} mono">${checkIconSvg(st)}${escapeHtml(val)}</span>
+      </div>
+    `);
+  }
+
+  const hostMtu = finiteOrNull(hc?.pathMtu);
+  if (hostMtu !== null) {
+    const st: PillarStatus = hostMtu >= THRESHOLDS.minEdtMtu ? "pass" : "warn";
+    netStatuses.push(st);
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Host Path MTU</span>
+        <span class="sc-val sc-inline-val ${st} mono">${checkIconSvg(st)}${escapeHtml(`${hostMtu} B`)}</span>
+      </div>
+    `);
+  }
+
+  const hostVpns = hc?.vpnOrSwgDetected ?? [];
+  if (hc) {
+    netStatuses.push(hostVpns.length > 0 ? "info" : "pass");
+    netRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Host VPN / Proxy</span>
+        <div class="sc-val">
+          ${
+            hostVpns.length > 0
+              ? `<div class="sc-chip-row">${hostVpns.map((v) => `<span class="sc-chip">${escapeHtml(v)}</span>`).join("")}</div>`
+              : hc.proxyConfigured
+                ? `<span class="sc-inline-val info">${checkIconSvg("info")}Proxy Configured</span>`
+                : `<span class="sc-inline-val pass">${checkIconSvg("pass")}Direct · No VPN/Proxy</span>`
+          }
+        </div>
+      </div>
+    `);
+  }
+
+  // Pillar 2: Host VDI Config & Plugins
+  const cfgStatuses: PillarStatus[] = [];
+  const cfgRows: string[] = [];
+
+  const vdaCfgCheck = hostChecks.find((c) => c.id === "C-CTX-VDA-CONFIG");
+  if (vdaCfgCheck || hc?.vdaVersion) {
+    const st = vdaCfgCheck ? checkStatusToPillar(vdaCfgCheck.status) : "pass";
+    cfgStatuses.push(st);
+    const label = hc?.vdaVersion ? `v${hc.vdaVersion}` : st === "pass" ? "Healthy" : "Needs attention";
+    const subParts: string[] = [];
+    if (hc?.vdaServiceStatus) subParts.push(`BrokerAgent: ${hc.vdaServiceStatus}`);
+    if (hc?.rendezvousV2Enabled === true) subParts.push("Rendezvous v2 ON");
+    if (hc?.rendezvousV2Enabled === false) subParts.push("Rendezvous OFF");
+    if (hc?.hdxDirectFirewallReady === true) subParts.push("Firewall Ready");
+    cfgRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Citrix VDA &amp; Rendezvous</span>
+        <div class="sc-val">
+          <span class="sc-inline-val ${st} mono">${checkIconSvg(st)}${escapeHtml(label)}</span>
+          ${subParts.length > 0 ? `<span class="sc-sub">${escapeHtml(subParts.join(" · "))}</span>` : ""}
+        </div>
+      </div>
+    `);
+  }
+
+  const w365CfgCheck = hostChecks.find((c) => c.id === "C-W365-HOST-CONFIG");
+  if (w365CfgCheck) {
+    const st = checkStatusToPillar(w365CfgCheck.status);
+    cfgStatuses.push(st);
+    const val = hc?.rdpShortpathConfigured === false ? "UDP Policy Restricted" : st === "pass" ? "UDP / Shortpath Ready" : "Needs attention";
+    cfgRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">W365 / AVD Host Policy</span>
+        <div class="sc-val">
+          <span class="sc-inline-val ${st}">${checkIconSvg(st)}${escapeHtml(val)}</span>
+          ${hc?.avdAgentStatus ? `<span class="sc-sub">${escapeHtml(`RDAgent: ${hc.avdAgentStatus}`)}</span>` : ""}
+        </div>
+      </div>
+    `);
+  }
+
+  const hostPluginChecks: Array<{ id: PluginCheckId; checkId: string; label: string }> = [
+    { id: "zoom", checkId: "C-PLUGIN-ZOOM", label: "Zoom VDI Host" },
+    { id: "teams", checkId: "C-PLUGIN-TEAMS-SLIMCORE", label: "Teams SlimCore Host" },
+    { id: "webex", checkId: "C-PLUGIN-WEBEX", label: "Webex VDI Host" },
+    { id: "remotedx", checkId: "C-PLUGIN-REMOTEDX", label: "RemoteDX Host" },
+  ];
+
+  for (const hp of hostPluginChecks) {
+    const check = hostChecks.find((c) => c.id === hp.checkId);
+    const info = hc?.plugins?.[hp.id];
+    if (!check && !info) continue;
+    const st = check ? checkStatusToPillar(check.status) : info?.hostReady ? "pass" : "warn";
+    cfgStatuses.push(st);
+    const val =
+      st === "pass"
+        ? info?.version
+          ? `v${info.version} · Ready`
+          : "Ready"
+        : "Needs attention";
+    cfgRows.push(`
+      <div class="sc-row">
+        <span class="sc-label">${escapeHtml(hp.label)}</span>
+        <span class="sc-val sc-inline-val ${st} ${info?.version ? "mono" : ""}">${checkIconSvg(st)}${escapeHtml(val)}</span>
+      </div>
+    `);
+  }
+
+  const netStatus = resolvePillarStatus(netStatuses);
+  const cfgStatus = resolvePillarStatus(cfgStatuses);
+
+  const metaChips: string[] = [];
+  const roleText = hostRoleLabel(hc?.hostType);
+  if (hc?.vdaVersion) metaChips.push(`${roleText} ${hc.vdaVersion}`);
+  else metaChips.push(roleText);
+  if (hc?.osName) metaChips.push(hc.osName);
+  if (totalCount > 0) metaChips.push(`${passCount} / ${totalCount} Host Checks Passed`);
 
   return `
-    <div class="host-strip">
+    <div class="host-strip${opts?.standalone ? " host-strip-standalone" : ""}">
       <div class="host-strip-head">
-        <span class="host-strip-title">Cloud PC / VDA Host Checks (-HostMode)</span>
-        <span class="sc-muted" style="font-size:11.5px;">Isolated from endpoint readiness score</span>
+        <div class="host-strip-title-row">
+          <span class="status-dot ${resolvePillarStatus([netStatus, cfgStatus])}"></span>
+          <span class="host-strip-title">Cloud PC / VDA Host Results (-HostMode)</span>
+        </div>
+        <div class="sc-chip-row">
+          ${metaChips.map((chip) => `<span class="meta-chip">${escapeHtml(chip)}</span>`).join("")}
+        </div>
       </div>
-      <div class="host-strip-grid">
-        ${hostChecks
-          .map((hc) => {
-            const st = checkStatusToPillar(hc.status);
-            return `
-              <div class="host-chip ${st}">
-                ${checkIconSvg(st)}
-                <span class="host-chip-name">${escapeHtml(hc.name)}</span>
-              </div>
-            `;
-          })
-          .join("")}
+      <div class="pillar-grid">
+        <article class="pillar-card ${netStatus}">
+          <div class="pillar-head">
+            <div class="pillar-title-wrap">
+              <span class="pillar-square ${netStatus}" aria-hidden="true"></span>
+              <h3 class="pillar-title">Host Outbound Network</h3>
+            </div>
+            <span class="pillar-badge ${netStatus}">${pillarBadgeLabel(netStatus)}</span>
+          </div>
+          <div class="sc-rows">
+            ${netRows.length > 0 ? netRows.join("") : `<div class="sc-row"><span class="sc-label">Outbound Checks</span><span class="sc-val sc-muted">None in current profile</span></div>`}
+          </div>
+        </article>
+        <article class="pillar-card ${cfgStatus}">
+          <div class="pillar-head">
+            <div class="pillar-title-wrap">
+              <span class="pillar-square ${cfgStatus}" aria-hidden="true"></span>
+              <h3 class="pillar-title">Host VDI Config &amp; Plugins</h3>
+            </div>
+            <span class="pillar-badge ${cfgStatus}">${pillarBadgeLabel(cfgStatus)}</span>
+          </div>
+          <div class="sc-rows">
+            ${cfgRows.length > 0 ? cfgRows.join("") : `<div class="sc-row"><span class="sc-label">Host Config</span><span class="sc-val sc-muted">No host plugins selected</span></div>`}
+          </div>
+        </article>
       </div>
     </div>
   `;
@@ -664,42 +876,60 @@ export function renderDeepScanScorecard(
     return `
       <section class="deep-upsell-banner" aria-label="Unlock Deep Local Verification">
         <div class="deep-upsell-left">
-          <div class="deep-upsell-title">Browser probes complete &mdash; run the Deep Local Script to verify the rest</div>
+          <div class="deep-upsell-title">Browser probes complete &mdash; run the Deep Local or Cloud PC / VDA Script to verify the rest</div>
           <div class="deep-upsell-items">
             <span class="deep-upsell-chip">Raw UDP 3478 &amp; EDT 443</span>
             <span class="deep-upsell-chip">TLS Inspection (Cert Issuers)</span>
             <span class="deep-upsell-chip">Gateway RTT, Path MTU &amp; Wi-Fi</span>
-            <span class="deep-upsell-chip">Installed Clients &amp; VDI Plugins</span>
+            <span class="deep-upsell-chip">Cloud PC / VDA Host &amp; Plugins</span>
           </div>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-jump-companion">Run Deep Local Script &rarr;</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-jump-companion">Run Deep Script &rarr;</button>
       </section>
     `;
   }
 
   const clientChecks = report.checks.filter((c) => !c.hostOnly);
+  const hostChecks = report.checks.filter((c) => c.hostOnly);
   const lc = report.localClient;
-  const osParts = [lc?.osName, lc?.osBuild ? `Build ${lc.osBuild}` : null].filter(Boolean);
-  const osLabel = osParts.length > 0 ? osParts.join(" · ") : "Local Endpoint";
+  const hc = report.hostClient;
+  const hasLocalEndpointData = Boolean(
+    lc ||
+      report.context.sources.includes("local_script") ||
+      report.context.sources.includes("imported") ||
+      clientChecks.some((c) => c.origin !== "browser"),
+  );
+  const isHostOnlyRun = !hasLocalEndpointData && (Boolean(hc) || hostChecks.length > 0);
+
+  const osParts = isHostOnlyRun
+    ? [hc?.osName, hc?.osBuild ? `Build ${hc.osBuild}` : null].filter(Boolean)
+    : [lc?.osName, lc?.osBuild ? `Build ${lc.osBuild}` : null].filter(Boolean);
+  const osLabel = osParts.length > 0 ? osParts.join(" · ") : isHostOnlyRun ? "Cloud PC / VDA" : "Local Endpoint";
 
   const hasBrowser = report.context.sources.includes("browser") || Boolean(report.speed);
-  const hasHost = report.context.sources.includes("host_script") || report.checks.some((c) => c.hostOnly);
-  const sourceLabel = hasBrowser
-    ? hasHost
-      ? "Browser + Deep Script + Host"
-      : "Browser + Deep Script"
-    : hasHost
-      ? "Deep Script + Host Mode"
-      : "Deep Script Only";
+  const hasHost =
+    report.context.sources.includes("host_script") || Boolean(hc) || hostChecks.length > 0;
+  const sourceLabel = isHostOnlyRun
+    ? hasBrowser
+      ? "Browser + Cloud PC / VDA Host"
+      : "Cloud PC / VDA Host Only"
+    : hasBrowser
+      ? hasHost
+        ? "Browser + Local Script + Host"
+        : "Browser + Deep Script"
+      : hasHost
+        ? "Local Script + Host Mode"
+        : "Deep Script Only";
 
   const justMergedCls = opts?.justMerged ? " just-merged" : "";
+  const barChecks = isHostOnlyRun ? hostChecks : clientChecks;
 
   return `
     <section class="deep-scorecard${justMergedCls}" id="deep-scan-scorecard" aria-label="Deep Local Scan Scorecard">
       <div class="scorecard-header">
         <div class="scorecard-title-group">
           <span class="status-dot ${safePillarStatus(analysis.overallVerdict === "ready" ? "pass" : analysis.overallVerdict === "blocked" ? "fail" : "warn")}"></span>
-          <h2 class="scorecard-heading">Deep Local Scan Results</h2>
+          <h2 class="scorecard-heading">${isHostOnlyRun ? "Cloud PC / VDA Host Scorecard" : "Deep Local Scan Results"}</h2>
           ${opts?.justMerged ? `<span class="merged-live-pill">Merged Live</span>` : ""}
         </div>
         <div class="scorecard-meta-chips">
@@ -714,16 +944,20 @@ export function renderDeepScanScorecard(
       </div>
 
       <div class="scorecard-body">
-        ${renderSegmentedPassBar(clientChecks)}
+        ${renderSegmentedPassBar(barChecks)}
 
-        <div class="pillar-grid">
-          ${renderUdpPillar(report)}
-          ${renderTlsSecurityPillar(report)}
-          ${renderLocalNetworkPillar(report)}
-          ${renderClientsPluginsPillar(report)}
-        </div>
+        ${
+          !isHostOnlyRun
+            ? `<div class="pillar-grid">
+                ${renderUdpPillar(report)}
+                ${renderTlsSecurityPillar(report)}
+                ${renderLocalNetworkPillar(report)}
+                ${renderClientsPluginsPillar(report)}
+              </div>`
+            : ""
+        }
 
-        ${renderHostModeStrip(report)}
+        ${renderHostModeStrip(report, { standalone: isHostOnlyRun })}
       </div>
     </section>
   `;

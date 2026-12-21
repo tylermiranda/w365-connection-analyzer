@@ -34,7 +34,7 @@ export function buildAiScanSnapshot(
 
   const checks: AiScanCheckSnapshot[] = safe.checks
     .filter((c) => CHECK_ID_PATTERN.test(c.id))
-    .slice(0, 35)
+    .slice(0, 50)
     .map((c) => ({
       id: c.id,
       category: c.category,
@@ -94,6 +94,21 @@ export function buildAiScanSnapshot(
           windowsAppVersion: safe.localClient.windowsAppVersion?.slice(0, 32) ?? null,
           citrixWorkspaceVersion: safe.localClient.citrixWorkspaceVersion?.slice(0, 32) ?? null,
           hostMode: Boolean(safe.localClient.hostMode),
+        }
+      : null,
+    hostClient: safe.hostClient
+      ? {
+          osName: safe.hostClient.osName?.slice(0, 48) ?? null,
+          hostType: safe.hostClient.hostType ?? null,
+          pathMtu: safe.hostClient.pathMtu ?? null,
+          vpnOrSwgDetected: (safe.hostClient.vpnOrSwgDetected ?? []).slice(0, 5),
+          proxyConfigured: Boolean(safe.hostClient.proxyConfigured),
+          vdaVersion: safe.hostClient.vdaVersion?.slice(0, 32) ?? null,
+          vdaServiceStatus: safe.hostClient.vdaServiceStatus?.slice(0, 24) ?? null,
+          rendezvousV2Enabled: safe.hostClient.rendezvousV2Enabled ?? null,
+          hdxDirectFirewallReady: safe.hostClient.hdxDirectFirewallReady ?? null,
+          rdpShortpathConfigured: safe.hostClient.rdpShortpathConfigured ?? null,
+          avdAgentStatus: safe.hostClient.avdAgentStatus?.slice(0, 24) ?? null,
         }
       : null,
     checks,

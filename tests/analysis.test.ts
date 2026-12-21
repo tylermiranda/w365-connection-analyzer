@@ -811,7 +811,7 @@ describe("Deep Local Scan Scorecard, All-Clear Banner & Smart Script-Only Metric
     expect(hasDeepLocalData(r)).toBe(false);
     const upsell = renderDeepScanScorecard(r, analysis);
     expect(upsell).toContain("deep-upsell-banner");
-    expect(upsell).toContain("Run Deep Local Script");
+    expect(upsell).toContain("Run Deep Script");
     expect(renderDeepScanScorecard(null, null)).toBe("");
 
     // Warning present suppresses All-Clear banner
@@ -853,8 +853,8 @@ describe("Deep Local Scan Scorecard, All-Clear Banner & Smart Script-Only Metric
 
     const scorecardHtml = renderDeepScanScorecard(r, analysis);
     expect(scorecardHtml).toContain("Add Browser Speed &amp; Edge Test");
-    expect(scorecardHtml).toContain("Cloud PC / VDA Host Checks (-HostMode)");
-    expect(scorecardHtml).toContain("VDA Registration PoP (reg.c.nssvc.net)");
+    expect(scorecardHtml).toContain("Cloud PC / VDA Host Results (-HostMode)");
+    expect(scorecardHtml).toContain("VDA Reg (reg.c.nssvc.net)");
   });
 
   it("escapes untrusted HTML across all new scorecard fields", () => {
@@ -902,5 +902,189 @@ describe("Deep Local Scan Scorecard, All-Clear Banner & Smart Script-Only Metric
     } finally {
       if (existsSync(tmpOut)) unlinkSync(tmpOut);
     }
+  });
+});
+
+describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
+  it("builds profile- & plugin-gated -HostMode one-liner and manual commands sharing the same token", () => {
+    const session = {
+      sessionId: "0123456789abcdef0123456789abcdef",
+      writeToken: "tok_abcdefghijklmnopqrstuv",
+      expiresAt: "2026-12-21T18:30:00.000Z",
+    };
+
+    const citrixOneLiner = buildHomeOneLiner(
+      "host",
+      session,
+      "citrix",
+      "ws.company.com",
+      "ns.company.com",
+      ["teams", "remotedx"],
+    );
+    expect(citrixOneLiner).toContain("-HostMode");
+    expect(citrixOneLiner).toContain("-Profile Citrix");
+    expect(citrixOneLiner).toContain("-Plugins teams,remotedx");
+    expect(citrixOneLiner).toContain(`-Session ${session.sessionId}`);
+    expect(citrixOneLiner).toContain(`-Token ${session.writeToken}`);
+    expect(citrixOneLiner).toContain("-NetScalerFqdn ns.company.com");
+    expect(citrixOneLiner).not.toContain("-WorkspaceFqdn");
+
+    const w365Manual = buildCompanionCommand("host", session, "w365", "", "", ["zoom", "teams"]);
+    expect(w365Manual).toContain('"$HOME\\Downloads\\w365check.ps1" -HostMode -Profile W365');
+    expect(w365Manual).toContain(`-Session ${session.sessionId}`);
+    expect(w365Manual).toContain(`-Token ${session.writeToken}`);
+    expect(w365Manual).not.toContain("-Plugins");
+  });
+
+  it("renders 3-tab Companion card and dual-slot live status strip", () => {
+    const html = renderCompanionCard(
+      {
+        osTab: "host",
+        selectedPlugins: ["zoom", "teams"],
+        session: {
+          sessionId: "0123456789abcdef0123456789abcdef",
+          writeToken: "tok_abcdefghijklmnopqrstuv",
+          expiresAt: "2026-12-21T18:30:00.000Z",
+        },
+        polling: true,
+        mergedNotice: "Merged 14 local checks (14 passed).",
+        clientMerged: true,
+        hostMerged: false,
+        clientCheckCount: 14,
+        hostCheckCount: 0,
+        showSource: false,
+        sourceCode: null,
+        showOneLiner: false,
+      },
+      "citrix",
+      "",
+      "",
+    );
+
+    expect(html).toContain('data-script-os="windows"');
+    expect(html).toContain('data-script-os="macos"');
+    expect(html).toContain('data-script-os="host"');
+    expect(html).toContain("Cloud PC / VDA");
+    expect(html).toContain("Citrix HDX Plus host checks");
+    expect(html).toContain("Local Device");
+    expect(html).toContain("Merged (14 checks)");
+    expect(html).toContain("Listening (same 15m token)...");
+    expect(html).toContain("Download w365check.ps1");
+  });
+
+  it("merges host_script payloads without overwriting localClient or L-* checks, and redacts hostClient", () => {
+    const local = sampleReport();
+    const hostPayload = parseImportedScanJson({
+      schemaVersion: "1.0",
+      context: {
+        profile: "citrix",
+        startedAt: "2026-12-21T18:00:00.000Z",
+        completedAt: "2026-12-21T18:00:04.000Z",
+        sources: ["host_script"],
+      },
+      edge: null,
+      speed: null,
+      webrtc: null,
+      localClient: null,
+      hostClient: {
+        osName: "Windows 11 Enterprise multi-session",
+        osBuild: "26100",
+        deviceHostname: "CPC-VDA-991",
+        hostType: "citrix_vda",
+        pathMtu: 1500,
+        vpnOrSwgDetected: [],
+        proxyConfigured: false,
+        proxyPacUrl: "https://pac.internal/vda.pac",
+        vdaVersion: "2402.0.100",
+        vdaServiceStatus: "Running",
+        rendezvousV2Enabled: true,
+        hdxDirectFirewallReady: true,
+        plugins: {
+          teams: { enabled: true, installed: true, version: "25001.1.0", hostReady: true },
+        },
+      },
+      checks: [
+        {
+          id: "C-CTX-REG-TLS",
+          origin: "host_script",
+          category: "citrix_gateway",
+          name: "VDA Registration PoP (reg.c.nssvc.net)",
+          target: "reg.c.nssvc.net",
+          protocol: "TCP 443",
+          status: "pass",
+          latencyMs: 14,
+          tlsInspection: "direct",
+          summary: "Verified from CPC-VDA-991.",
+          hostOnly: true,
+        },
+        {
+          id: "C-CTX-EDT-UDP443",
+          origin: "host_script",
+          category: "citrix_gateway",
+          name: "VDA Outbound Citrix EDT (UDP 443)",
+          target: "global.g.nssvc.net:443",
+          protocol: "UDP 443 (DTLS 1.2)",
+          status: "pass",
+          latencyMs: 18,
+          tlsInspection: "unverified",
+          summary: "Citrix EDT DTLS 1.2 verified.",
+          softCheck: true,
+          hostOnly: true,
+        },
+      ],
+    });
+
+    const mergedLocalFirst = mergeReports(local, hostPayload);
+    expect(mergedLocalFirst.localClient?.deviceHostname).toBe("CORP-LT-402");
+    expect(mergedLocalFirst.localClient?.gatewayRttMs).toBe(2.4);
+    expect(mergedLocalFirst.hostClient?.deviceHostname).toBe("CPC-VDA-991");
+    expect(mergedLocalFirst.hostClient?.vdaVersion).toBe("2402.0.100");
+    expect(mergedLocalFirst.context.sources).toEqual(["browser", "local_script", "host_script"]);
+
+    // Reverse order (host first, then local) preserves hostClient
+    const mergedHostFirst = mergeReports(hostPayload, local);
+    expect(mergedHostFirst.localClient?.deviceHostname).toBe("CORP-LT-402");
+    expect(mergedHostFirst.hostClient?.deviceHostname).toBe("CPC-VDA-991");
+
+    // Redaction scrubs hostClient hostname and PAC URL everywhere
+    const redacted = sanitizeReportForExport(mergedLocalFirst, true);
+    expect(redacted.hostClient?.deviceHostname).toBe("[REDACTED-HOST]");
+    expect(redacted.hostClient?.proxyPacUrl).toBe("[REDACTED-PAC-URL]");
+    expect(redacted.checks.find((c) => c.id === "C-CTX-REG-TLS")?.summary).not.toContain("CPC-VDA-991");
+
+    const md = buildItMarkdownSummary(mergedLocalFirst, analyzeScanReport(mergedLocalFirst), true);
+    expect(md).toContain("Cloud PC / VDA Host");
+    expect(md).toContain("VDA 2402.0.100");
+    expect(md).toContain("Rendezvous v2 ON");
+    expect(md).not.toContain("CPC-VDA-991");
+
+    const aiSnap = buildAiScanSnapshot(mergedLocalFirst, analyzeScanReport(mergedLocalFirst), true);
+    expect(aiSnap.hostClient?.hostType).toBe("citrix_vda");
+    expect(aiSnap.hostClient?.vdaVersion).toBe("2402.0.100");
+
+    // Upgraded Host Scorecard renders both host pillars & standalone host-only view
+    const combinedHtml = renderDeepScanScorecard(mergedLocalFirst, analyzeScanReport(mergedLocalFirst));
+    expect(combinedHtml).toContain("Cloud PC / VDA Host Results (-HostMode)");
+    expect(combinedHtml).toContain("Host Outbound Network");
+    expect(combinedHtml).toContain("Host VDI Config &amp; Plugins");
+    expect(combinedHtml).toContain("2402.0.100");
+    expect(combinedHtml).toContain("Rendezvous v2 ON");
+
+    const hostOnlyHtml = renderDeepScanScorecard(hostPayload, analyzeScanReport(hostPayload));
+    expect(hostOnlyHtml).toContain("Cloud PC / VDA Host Scorecard");
+    expect(hostOnlyHtml).toContain("Cloud PC / VDA Host Only");
+    expect(hostOnlyHtml).not.toContain("Local Machine &amp; Network");
+  });
+
+  it("enforces host-only profile gating and ?slot=host upload in public/scripts/w365check.ps1", () => {
+    const ps1 = readFileSync(resolve(process.cwd(), "public/scripts/w365check.ps1"), "utf8");
+    expect(ps1).toContain("if (-not $HostMode)");
+    expect(ps1).toContain('$slot = if ($HostMode) { "host" } else { "client" }');
+    expect(ps1).toContain("/api/sessions/$Session?slot=$slot");
+    expect(ps1).toContain("C-W365-SHORTPATH-UDP");
+    expect(ps1).toContain("C-CTX-EDT-UDP443");
+    expect(ps1).toContain("C-CTX-VDA-CONFIG");
+    expect(ps1).toContain("C-W365-HOST-CONFIG");
+    expect(ps1).toContain("w365check-host-results.json");
   });
 });

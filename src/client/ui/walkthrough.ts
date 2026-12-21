@@ -71,9 +71,9 @@ export const WALKTHROUGH_STEPS: readonly WalkthroughStep[] = [
     id: "companion",
     selector: '[data-tour-target="companion"]',
     preferredPlacement: "left",
-    title: "Go deeper with the local script",
-    body: "Browsers cannot send raw UDP or inspect TLS certificates. Copy the pre-wired Windows (.ps1) or macOS (.sh) one-liner to test UDP 3478 Shortpath, UDP 443 Citrix EDT, TLS inspection, MTU, and optional VDI plugins—results merge live for 15 minutes.",
-    badge: "SHA-256 verified · No usernames/SSIDs",
+    title: "Go deeper on your PC & Cloud PC / VDA",
+    body: "Browsers cannot send raw UDP or inspect TLS certificates. Copy the Windows (.ps1) or macOS (.sh) one-liner on your local device, then optionally switch to the Cloud PC / VDA tab inside your VDI session—both reuse the same 15-minute token to merge end-to-end results live.",
+    badge: "Same 15m token · Local + Cloud PC / VDA",
   },
   {
     id: "assistant",

@@ -6,6 +6,8 @@ import {
   type CheckStatus,
   type DiagnosticCheck,
   type EdgeInfo,
+  type HostClientTelemetry,
+  type HostEnvironmentType,
   type LocalClientTelemetry,
   type NatType,
   type PluginCheckId,
@@ -44,6 +46,12 @@ const ALLOWED_NAT = new Set<NatType>([
   "unknown",
 ]);
 const ALLOWED_PLUGINS = new Set<PluginCheckId>(ALL_PLUGIN_CHECKS);
+const ALLOWED_HOST_TYPES = new Set<HostEnvironmentType>([
+  "w365_cloud_pc",
+  "avd",
+  "citrix_vda",
+  "windows_host",
+]);
 const ALLOWED_DOC_HOSTS = new Set([
   "learn.microsoft.com",
   "docs.citrix.com",
@@ -159,28 +167,32 @@ function normalizeWebRtc(raw: unknown): WebRtcNatTelemetry | null {
   };
 }
 
+function normalizePluginsMap(
+  raw: unknown,
+): Partial<Record<PluginCheckId, PluginDetectionInfo>> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Partial<Record<PluginCheckId, PluginDetectionInfo>> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!ALLOWED_PLUGINS.has(k as PluginCheckId)) continue;
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const p = v as Record<string, unknown>;
+    out[k as PluginCheckId] = {
+      enabled: p.enabled === true,
+      installed: p.installed === true,
+      ...(p.version !== undefined ? { version: strOrNull(p.version, 64) } : {}),
+      ...(strArray(p.registrations, 16, 128) ? { registrations: strArray(p.registrations, 16, 128) } : {}),
+      ...(typeof p.stagingReady === "boolean" || p.stagingReady === null ? { stagingReady: p.stagingReady } : {}),
+      ...(typeof p.hostReady === "boolean" || p.hostReady === null ? { hostReady: p.hostReady } : {}),
+      ...(typeof p.detail === "string" ? { detail: p.detail.slice(0, 512) } : {}),
+    };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeLocalClient(raw: unknown): LocalClientTelemetry | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const lc = raw as Record<string, unknown>;
-  let plugins: Partial<Record<PluginCheckId, PluginDetectionInfo>> | undefined;
-  if (lc.plugins && typeof lc.plugins === "object" && !Array.isArray(lc.plugins)) {
-    const out: Partial<Record<PluginCheckId, PluginDetectionInfo>> = {};
-    for (const [k, v] of Object.entries(lc.plugins as Record<string, unknown>)) {
-      if (!ALLOWED_PLUGINS.has(k as PluginCheckId)) continue;
-      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-      const p = v as Record<string, unknown>;
-      out[k as PluginCheckId] = {
-        enabled: p.enabled === true,
-        installed: p.installed === true,
-        ...(p.version !== undefined ? { version: strOrNull(p.version, 64) } : {}),
-        ...(strArray(p.registrations, 16, 128) ? { registrations: strArray(p.registrations, 16, 128) } : {}),
-        ...(typeof p.stagingReady === "boolean" || p.stagingReady === null ? { stagingReady: p.stagingReady } : {}),
-        ...(typeof p.hostReady === "boolean" || p.hostReady === null ? { hostReady: p.hostReady } : {}),
-        ...(typeof p.detail === "string" ? { detail: p.detail.slice(0, 512) } : {}),
-      };
-    }
-    if (Object.keys(out).length > 0) plugins = out;
-  }
+  const plugins = normalizePluginsMap(lc.plugins);
 
   return {
     ...(optStr(lc.osName, 128) !== undefined ? { osName: optStr(lc.osName, 128) } : {}),
@@ -212,6 +224,41 @@ function normalizeLocalClient(raw: unknown): LocalClientTelemetry | null {
     ...(typeof lc.hdxDirectFirewallReady === "boolean" || lc.hdxDirectFirewallReady === null
       ? { hdxDirectFirewallReady: lc.hdxDirectFirewallReady }
       : {}),
+  };
+}
+
+function normalizeHostClient(raw: unknown): HostClientTelemetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hc = raw as Record<string, unknown>;
+  const plugins = normalizePluginsMap(hc.plugins);
+  const hostType: HostEnvironmentType | undefined =
+    typeof hc.hostType === "string" && ALLOWED_HOST_TYPES.has(hc.hostType as HostEnvironmentType)
+      ? (hc.hostType as HostEnvironmentType)
+      : undefined;
+
+  return {
+    ...(optStr(hc.osName, 128) !== undefined ? { osName: optStr(hc.osName, 128) } : {}),
+    ...(optStr(hc.osBuild, 64) !== undefined ? { osBuild: optStr(hc.osBuild, 64) } : {}),
+    ...(optStr(hc.deviceHostname, 128) !== undefined ? { deviceHostname: optStr(hc.deviceHostname, 128) } : {}),
+    ...(hostType ? { hostType } : {}),
+    ...(hc.pathMtu !== undefined ? { pathMtu: finiteOrNull(hc.pathMtu) } : {}),
+    ...(strArray(hc.vpnOrSwgDetected, 16, 64) ? { vpnOrSwgDetected: strArray(hc.vpnOrSwgDetected, 16, 64) } : {}),
+    ...(typeof hc.proxyConfigured === "boolean" ? { proxyConfigured: hc.proxyConfigured } : {}),
+    ...(hc.proxyPacUrl !== undefined ? { proxyPacUrl: strOrNull(hc.proxyPacUrl, 512) } : {}),
+    ...(strArray(hc.dnsServers, 16, 128) ? { dnsServers: strArray(hc.dnsServers, 16, 128) } : {}),
+    ...(hc.vdaVersion !== undefined ? { vdaVersion: strOrNull(hc.vdaVersion, 64) } : {}),
+    ...(hc.vdaServiceStatus !== undefined ? { vdaServiceStatus: strOrNull(hc.vdaServiceStatus, 32) } : {}),
+    ...(typeof hc.rendezvousV2Enabled === "boolean" || hc.rendezvousV2Enabled === null
+      ? { rendezvousV2Enabled: hc.rendezvousV2Enabled }
+      : {}),
+    ...(typeof hc.hdxDirectFirewallReady === "boolean" || hc.hdxDirectFirewallReady === null
+      ? { hdxDirectFirewallReady: hc.hdxDirectFirewallReady }
+      : {}),
+    ...(typeof hc.rdpShortpathConfigured === "boolean" || hc.rdpShortpathConfigured === null
+      ? { rdpShortpathConfigured: hc.rdpShortpathConfigured }
+      : {}),
+    ...(hc.avdAgentStatus !== undefined ? { avdAgentStatus: strOrNull(hc.avdAgentStatus, 32) } : {}),
+    ...(plugins ? { plugins } : {}),
   };
 }
 
@@ -305,6 +352,19 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
               : undefined,
         }
       : base.localClient,
+    hostClient: incoming.hostClient
+      ? {
+          ...(base.hostClient ?? {}),
+          ...incoming.hostClient,
+          plugins:
+            base.hostClient?.plugins || incoming.hostClient.plugins
+              ? {
+                  ...(base.hostClient?.plugins ?? {}),
+                  ...(incoming.hostClient.plugins ?? {}),
+                }
+              : undefined,
+        }
+      : (base.hostClient ?? null),
     checks: Array.from(byId.values()),
   };
 }
@@ -385,6 +445,7 @@ export function parseImportedScanJson(raw: unknown): ScanReport {
       speed: normalizeSpeed(obj.speed),
       webrtc: normalizeWebRtc(obj.webrtc),
       localClient: normalizeLocalClient(obj.localClient),
+      hostClient: normalizeHostClient(obj.hostClient),
       checks,
     };
 
@@ -626,6 +687,12 @@ export function buildItMarkdownSummary(
 ): string {
   const safe = sanitizeReportForExport(report, redact);
   const hostToScrub = redact ? report.localClient?.deviceHostname : undefined;
+  const hostSideNameToScrub = redact ? report.hostClient?.deviceHostname : undefined;
+  const scrubText = (s: string) => {
+    let out = scrubFreeText(s, hostToScrub);
+    if (hostSideNameToScrub) out = scrubFreeText(out, hostSideNameToScrub);
+    return out;
+  };
   const effectiveAnalysis = redact ? analyzeScanReport(safe) : analysis;
   const lines: string[] = [
     `# W365 & Citrix Connection Diagnostic Summary`,
@@ -698,11 +765,32 @@ export function buildItMarkdownSummary(
     }
   }
 
+  if (safe.hostClient) {
+    const hc = safe.hostClient;
+    const roleLabel =
+      hc.hostType === "citrix_vda"
+        ? "Citrix VDA"
+        : hc.hostType === "w365_cloud_pc"
+          ? "Windows 365 Cloud PC"
+          : hc.hostType === "avd"
+            ? "Azure Virtual Desktop"
+            : "Windows Host";
+    const extras: string[] = [];
+    if (hc.vdaVersion) extras.push(`VDA ${hc.vdaVersion}`);
+    if (hc.rendezvousV2Enabled === true) extras.push("Rendezvous v2 ON");
+    if (hc.rendezvousV2Enabled === false) extras.push("Rendezvous v2 OFF");
+    if (hc.rdpShortpathConfigured === true) extras.push("RDP Shortpath Allowed");
+    if (hc.rdpShortpathConfigured === false) extras.push("RDP Shortpath Restricted");
+    lines.push(
+      `- **Cloud PC / VDA Host**: ${roleLabel} | ${hc.osName ?? "Windows"} | MTU ${hc.pathMtu ?? "?"} | VPN/SWG: ${hc.vpnOrSwgDetected?.join(", ") || "None detected"}${extras.length > 0 ? ` | ${extras.join(" | ")}` : ""}`,
+    );
+  }
+
   if (effectiveAnalysis.priorityActions.length > 0) {
     lines.push("", "## Priority Findings");
     for (const act of effectiveAnalysis.priorityActions) {
-      const title = redact ? scrubFreeText(act.title, hostToScrub) : act.title;
-      const remediation = redact ? scrubFreeText(act.itRemediation, hostToScrub) : act.itRemediation;
+      const title = redact ? scrubText(act.title) : act.title;
+      const remediation = redact ? scrubText(act.itRemediation) : act.itRemediation;
       lines.push(`- **[${act.severity.toUpperCase()}] ${title}**: ${remediation}`);
     }
   }

@@ -13,11 +13,15 @@
   - Tests raw UDP 3478 (W365 Shortpath STUN/TURN), raw UDP 443 (Citrix EDT DTLS 1.2),
     HDX Direct STUN NAT mapping, TLS certificate issuers (SSL/MITM inspection check),
     Path MTU, default gateway RTT, VPN/SWG adapters, and Windows App / Citrix Workspace versions.
-  - Saves local w365check-results.json. If -Session and -Token are passed (without -NoUpload),
-    uploads the JSON to a 15-minute ephemeral session so your open browser tab updates live.
+  - Saves local w365check-results.json (or w365check-host-results.json in -HostMode).
+    If -Session and -Token are passed (without -NoUpload), uploads the JSON to a 15-minute
+    ephemeral dual-slot session so your open browser tab merges local and Cloud PC / VDA
+    results live using the same token.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File "$HOME\Downloads\w365check.ps1" -Session <id> -Token <token>
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File "$HOME\Downloads\w365check.ps1" -HostMode -Profile Citrix -Session <id> -Token <token>
 #>
 [CmdletBinding()]
 param(
@@ -208,8 +212,13 @@ function Test-CitrixVdaChannelsAllowed {
 }
 
 Write-Host ""
-Write-Host "W365 & Citrix Connection Analyzer (Local Companion Script)" -ForegroundColor Green
-Write-Host "Read-only diagnostics | Zero credentials | Never collects OS username or Wi-Fi SSID" -ForegroundColor DarkGray
+if ($HostMode) {
+  Write-Host "W365 & Citrix Connection Analyzer (Cloud PC / VDA Host Mode)" -ForegroundColor Green
+  Write-Host "Read-only host diagnostics | Profile: $Profile | Zero credentials | Preserves local device results" -ForegroundColor DarkGray
+} else {
+  Write-Host "W365 & Citrix Connection Analyzer (Local Companion Script)" -ForegroundColor Green
+  Write-Host "Read-only diagnostics | Zero credentials | Never collects OS username or Wi-Fi SSID" -ForegroundColor DarkGray
+}
 Write-Host ""
 
 function Add-Check {
@@ -425,7 +434,8 @@ function Test-CitrixDtlsUdp443 {
     [string]$Category,
     [string]$Name,
     [string]$HostName,
-    [string]$Remediation
+    [string]$Remediation,
+    [bool]$IsHostOnly = $false
   )
   $udp = New-Object System.Net.Sockets.UdpClient
   $udp.Client.ReceiveTimeout = 1100
@@ -433,7 +443,7 @@ function Test-CitrixDtlsUdp443 {
     $ips = @([System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })
     if ($ips.Count -eq 0) {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
-        -Status "warn" -LatencyMs $null -Summary "DNS resolution failed for UDP 443 EDT probe." -Remediation $Remediation -SoftCheck $true
+        -Status "warn" -LatencyMs $null -Summary "DNS resolution failed for UDP 443 EDT probe." -Remediation $Remediation -SoftCheck $true -IsHostOnly $IsHostOnly
       return
     }
     $ip = $ips[0]
@@ -514,7 +524,7 @@ function Test-CitrixDtlsUdp443 {
     if ($null -eq $resp) {
       $reason = if ($lastErr) { "UDP 443 DTLS probe failed ($lastErr)." } elseif ($timedOut) { "UDP 443 DTLS probe timed out after 3 attempts; Citrix sessions may fall back to TCP 443." } else { "UDP 443 DTLS probe did not receive a reply." }
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
-        -Status "warn" -LatencyMs $null -Summary $reason -Remediation $Remediation -SoftCheck $true
+        -Status "warn" -LatencyMs $null -Summary $reason -Remediation $Remediation -SoftCheck $true -IsHostOnly $IsHostOnly
       return
     }
 
@@ -523,26 +533,69 @@ function Test-CitrixDtlsUdp443 {
     if ($validDtls) {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443 (DTLS 1.2)" `
         -Status "pass" -LatencyMs $ms -TlsInspection "unverified" `
-        -Summary "Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ($ms ms via $ip; certificate verified via TCP 443 check)." -SoftCheck $true
+        -Summary "Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ($ms ms via $ip; certificate verified via TCP 443 check)." -SoftCheck $true -IsHostOnly $IsHostOnly
     } else {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
         -Status "warn" -LatencyMs $ms -Summary "Received non-DTLS reply on UDP 443; Citrix may fall back to TCP 443." `
-        -Remediation $Remediation -SoftCheck $true
+        -Remediation $Remediation -SoftCheck $true -IsHostOnly $IsHostOnly
     }
   } catch {
     Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
       -Status "warn" -LatencyMs $null -Summary ("UDP 443 DTLS probe error: " + $_.Exception.Message) `
-      -Remediation $Remediation -SoftCheck $true
+      -Remediation $Remediation -SoftCheck $true -IsHostOnly $IsHostOnly
   } finally {
     $udp.Close()
   }
 }
 
-# 1. Local Environment (NEVER reads username or Wi-Fi SSID)
+# Shared OS, Path MTU, and VPN/SWG/Proxy helpers (NEVER reads OS username or Wi-Fi SSID)
 $osCaption = (Get-CimInstance Win32_OperatingSystem).Caption
 $osBuild = (Get-CimInstance Win32_OperatingSystem).BuildNumber
-$gatewayIp = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Sort-Object RouteMetric | Select-Object -First 1).NextHop
+
+function Measure-PathMtu {
+  foreach ($payloadSize in @(1472, 1440, 1400, 1372, 1280)) {
+    $null = ping.exe -n 1 -f -l $payloadSize -w 1200 1.1.1.1 2>$null
+    if ($LASTEXITCODE -eq 0) {
+      return ($payloadSize + 28)
+    }
+  }
+  return $null
+}
+
+function Get-VpnAndProxyState {
+  $vpns = New-Object System.Collections.Generic.List[string]
+  $adapters = Get-NetAdapter | Where-Object { $_.Status -eq "Up" }
+  foreach ($a in $adapters) {
+    $desc = "$($a.Name) $($a.InterfaceDescription)"
+    foreach ($vendor in @("Zscaler", "GlobalProtect", "AnyConnect", "Cisco Secure", "Netskope", "Cloudflare WARP", "Tailscale", "WireGuard", "Global Secure Access", "Fortinet", "Pulse Secure")) {
+      if ($desc -match $vendor -and -not $vpns.Contains($vendor)) { $vpns.Add($vendor) }
+    }
+  }
+  $inetKey = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+  $proxyOn = ($inetKey.ProxyEnable -eq 1) -or (-not [string]::IsNullOrWhiteSpace($inetKey.AutoConfigURL))
+  return @{
+    vpnList      = $vpns
+    proxyEnabled = [bool]$proxyOn
+    pacUrl       = $inetKey.AutoConfigURL
+  }
+}
+
+$pathMtu = Measure-PathMtu
+$netEnv = Get-VpnAndProxyState
+$vpnList = $netEnv.vpnList
+$proxyEnabled = $netEnv.proxyEnabled
+$pacUrl = $netEnv.pacUrl
+
 $gwRttMs = $null
+$wifiBand = $null; $wifiChannel = $null; $wifiSignal = $null; $wifiLink = $null
+$winAppVer = $null; $cwaVer = $null; $teamsOptReady = $null
+$natType = "unknown"
+$stunResults = New-Object System.Collections.ArrayList
+$hostClientPayload = $null
+
+if (-not $HostMode) {
+# 1. Local Environment (NEVER reads username or Wi-Fi SSID)
+$gatewayIp = (Get-NetRoute -DestinationPrefix "0.0.0.0/0" | Sort-Object RouteMetric | Select-Object -First 1).NextHop
 if ($gatewayIp) {
   $ping = Test-Connection -ComputerName $gatewayIp -Count 3 -ErrorAction SilentlyContinue
   if ($ping) {
@@ -556,7 +609,6 @@ if ($gatewayIp) {
 }
 
 # Wi-Fi signal/band/channel ONLY (explicitly skips SSID/BSSID)
-$wifiBand = $null; $wifiChannel = $null; $wifiSignal = $null; $wifiLink = $null
 $wlanOut = netsh wlan show interfaces 2>$null
 if ($wlanOut) {
   foreach ($line in $wlanOut) {
@@ -574,14 +626,6 @@ if ($wlanOut) {
 }
 
 # Path MTU discovery (critical for Citrix EDT)
-$pathMtu = $null
-foreach ($payloadSize in @(1472, 1440, 1400, 1372, 1280)) {
-  $pOut = ping.exe -n 1 -f -l $payloadSize -w 1200 1.1.1.1 2>$null
-  if ($LASTEXITCODE -eq 0) {
-    $pathMtu = $payloadSize + 28
-    break
-  }
-}
 if ($null -ne $pathMtu) {
   $mtuStatus = if ($pathMtu -ge 1400) { "pass" } else { "warn" }
   Add-Check -Id "L-LOCAL-MTU" -Category "local_network" -Name "Path MTU Discovery" `
@@ -589,19 +633,6 @@ if ($null -ne $pathMtu) {
     -Summary "Unfragmented Path MTU is $pathMtu bytes." `
     -Remediation "MTU below 1400 bytes can fragment Citrix EDT and RDP Shortpath UDP packets; verify VPN MTU clamping and Citrix EDT MTU Discovery." -SoftCheck $true
 }
-
-# VPN / SWG / Proxy detection
-$vpnList = New-Object System.Collections.Generic.List[string]
-$adapters = Get-NetAdapter | Where-Object { $_.Status -eq "Up" }
-foreach ($a in $adapters) {
-  $desc = "$($a.Name) $($a.InterfaceDescription)"
-  foreach ($vendor in @("Zscaler", "GlobalProtect", "AnyConnect", "Cisco Secure", "Netskope", "Cloudflare WARP", "Tailscale", "WireGuard", "Global Secure Access", "Fortinet", "Pulse Secure")) {
-    if ($desc -match $vendor -and -not $vpnList.Contains($vendor)) { $vpnList.Add($vendor) }
-  }
-}
-$inetKey = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
-$proxyEnabled = ($inetKey.ProxyEnable -eq 1) -or (-not [string]::IsNullOrWhiteSpace($inetKey.AutoConfigURL))
-$pacUrl = $inetKey.AutoConfigURL
 
 # Installed Client Versions (Windows App / MSRDC & Citrix Workspace app)
 $winAppPkg = Get-AppxPackage -Name "*Windows365*","*MicrosoftCorporationII.Windows365*","*WindowsApp*" | Select-Object -First 1
@@ -878,8 +909,6 @@ if ($Profile -eq "All" -or $Profile -eq "W365") {
 }
 
 # 3. Citrix Gateway Rendezvous & HDX Direct Deep Probes
-$natType = "unknown"
-$stunResults = New-Object System.Collections.ArrayList
 if ($Profile -eq "All" -or $Profile -eq "Citrix") {
   Test-TlsEndpoint -Id "L-CTX-ACCOUNTS-TLS" -Category "citrix_gateway" -Name "Citrix Accounts TLS & Cert" `
     -HostName "accounts.cloud.com" -Remediation "Allow TCP 443 to accounts.cloud.com without SSL inspection."
@@ -944,116 +973,297 @@ if (-not [string]::IsNullOrWhiteSpace($NetScalerFqdn)) {
     -HostName $NetScalerFqdn -Remediation "Allow outbound UDP 443 (DTLS 1.2) to $NetScalerFqdn."
 }
 
-# 5. Optional Cloud PC / Citrix VDA Host Mode (-HostMode, strictly isolated from laptop scoring)
-if ($HostMode) {
-  Test-TlsEndpoint -Id "C-CTX-REG-TLS" -Category "client_host" -Name "VDA Registration PoP (reg.c.nssvc.net)" `
-    -HostName "reg.c.nssvc.net" -Remediation "Allow VDA outbound TCP 443 to reg.c.nssvc.net (*.c.nssvc.net)." -IsHostOnly $true
-  Test-TlsEndpoint -Id "C-CTX-HDXPLUS-REG" -Category "client_host" -Name "HDX Plus Cloud PC Registration" `
-    -HostName "api.cloud.com" -Remediation "Allow Cloud PC outbound TCP 443 to api.cloud.com (/cloudpcregistration) and *.apps.cloud.com." -IsHostOnly $true
+} else {
+# 5. Cloud PC / Citrix VDA Host Mode (-HostMode: strictly host-only, profile- & plugin-gated)
+$vdaState = Get-CitrixVdaAllowListState
+$rdAgentSvc = Get-Service -Name "RDAgentBootLoader","RDAgent" -ErrorAction SilentlyContinue | Select-Object -First 1
+$avdAgentStatus = if ($rdAgentSvc) { [string]$rdAgentSvc.Status } else { $null }
+$isCloudPcMarker = (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows365") -or
+                   (Test-Path "HKLM:\SOFTWARE\Microsoft\CloudPC") -or
+                   ($null -ne (Get-Service -Name "CloudPCRedirector","W365*" -ErrorAction SilentlyContinue | Select-Object -First 1))
+$isAvdMarker = ($null -ne $rdAgentSvc) -or ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Teams" -ErrorAction SilentlyContinue).IsWVDEnvironment -eq 1)
+$hostType = if ($vdaState.isVda) {
+  "citrix_vda"
+} elseif ($isCloudPcMarker) {
+  "w365_cloud_pc"
+} elseif ($isAvdMarker) {
+  "avd"
+} else {
+  "windows_host"
+}
 
-  $vdaState = Get-CitrixVdaAllowListState
+$vdaVersion = $null
+$vdaServiceStatus = $null
+$rendezvousV2Enabled = $null
+$hdxDirectFwReady = $null
+$rdpShortpathConfigured = $null
 
-  if ($EnabledPlugins -contains "zoom") {
-    $zoomHostInstall = (@(Get-UninstallMatches -RegexPattern "Zoom.*VDI" | Where-Object { $_.DisplayName -notmatch "Plugin" }).Count -gt 0) -or
-                       (Test-Path "$env:ProgramFiles\ZoomVDI\bin\Zoom.exe") -or
-                       (Test-Path "${env:ProgramFiles(x86)}\ZoomVDI\bin\Zoom.exe")
-    $vcZoom = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("ZOOMHDX", "ZOOMHDC", "ZOOMHDA", "ZOOMHDS", "ZOOMHDV")
-    $zhIssues = New-Object System.Collections.Generic.List[string]
-    if (-not $zoomHostInstall) { [void]$zhIssues.Add("Zoom VDI host client not detected") }
-    if ($vdaState.isVda -and -not $vcZoom.ok) { [void]$zhIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcZoom.missing -join ', ')") }
-    $zhStatus = if ($zhIssues.Count -eq 0) { "pass" } else { "warn" }
-    $zhSummary = if ($zhIssues.Count -eq 0) {
-      if ($vdaState.isVda) { "Zoom VDI host client installed and Citrix VirtualChannelWhiteList allows Zoom channels." } else { "Zoom VDI host client installed." }
-    } else {
-      "Zoom VDI host issue(s): $($zhIssues -join '; ')."
-    }
-    if ($PluginTelemetry.Contains("zoom")) { $PluginTelemetry["zoom"]["hostReady"] = ($zhStatus -eq "pass") }
-    Add-Check -Id "C-PLUGIN-ZOOM" -Category "client_host" -Name "Zoom VDI Host & Virtual Channels" `
-      -Target "ZoomVDI / VCPolicies" -Protocol "VDI Host" -Status $zhStatus -LatencyMs 0 `
-      -Summary $zhSummary `
-      -Remediation "Install the Zoom VDI host client on the Cloud PC/VDA and allow ZOOMHDX, ZOOMHDC, ZOOMHDA, ZOOMHDS, ZOOMHDV (plus 1ZOOMAUS for plugin management) in Citrix Virtual Channel Allow List." `
+# Host Path MTU discovery
+if ($null -ne $pathMtu) {
+  $mtuStatus = if ($pathMtu -ge 1400) { "pass" } else { "warn" }
+  Add-Check -Id "C-HOST-MTU" -Category "local_network" -Name "Host Path MTU Discovery" `
+    -Target "1.1.1.1 (DF bit set)" -Protocol "ICMP / IP" -Status $mtuStatus -LatencyMs $null `
+    -Summary "Unfragmented host Path MTU is $pathMtu bytes." `
+    -Remediation "MTU below 1400 bytes on the Cloud PC / VDA can fragment Citrix EDT and RDP Shortpath UDP packets; review virtual NIC and VPN/SWG MTU settings." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+# 5a. Windows 365 / AVD Host Checks (ONLY when Profile is All or W365)
+if ($Profile -eq "All" -or $Profile -eq "W365") {
+  Test-TlsEndpoint -Id "C-W365-RDWEB-TLS" -Category "w365_native" -Name "Cloud PC Outbound W365 Web Feed TLS" `
+    -HostName "rdweb.wvd.microsoft.com" -Remediation "Allow outbound TCP 443 from the Cloud PC / AVD host to *.wvd.microsoft.com without TLS inspection." -IsHostOnly $true
+  Test-TlsEndpoint -Id "C-W365-RDBROKER-TLS" -Category "w365_native" -Name "Cloud PC Outbound AVD Broker TLS" `
+    -HostName "rdbroker.wvd.microsoft.com" -Remediation "Allow outbound TCP 443 from the Cloud PC / AVD host to rdbroker.wvd.microsoft.com without TLS inspection." -IsHostOnly $true
+  Test-TlsEndpoint -Id "C-W365-GW-TLS" -Category "w365_native" -Name "Cloud PC Outbound RD Gateway TLS" `
+    -HostName "afdfp-rdgateway-r1.wvd.microsoft.com" -Remediation "Allow outbound TCP 443 from the Cloud PC / AVD host to *.wvd.microsoft.com without SSL/SWG inspection." -IsHostOnly $true
+
+  $udpHostW365 = New-Object System.Net.Sockets.UdpClient
+  $udpHostW365.Client.ReceiveTimeout = 2800
+  $stunHostW365 = Invoke-StunBinding -Udp $udpHostW365 -HostName "world.relay.avd.microsoft.com" -Port 3478
+  $udpHostW365.Close()
+  if ($stunHostW365.ok) {
+    Add-Check -Id "C-W365-SHORTPATH-UDP" -Category "w365_native" -Name "Cloud PC Outbound Shortpath UDP 3478" `
+      -Target "world.relay.avd.microsoft.com:3478" -Protocol "UDP 3478" -Status "pass" -LatencyMs $stunHostW365.rttMs `
+      -Summary "Cloud PC outbound UDP 3478 STUN binding succeeded ($($stunHostW365.rttMs) ms via $($stunHostW365.ip))." `
+      -SoftCheck $true -IsHostOnly $true
+  } else {
+    Add-Check -Id "C-W365-SHORTPATH-UDP" -Category "w365_native" -Name "Cloud PC Outbound Shortpath UDP 3478" `
+      -Target "world.relay.avd.microsoft.com:3478" -Protocol "UDP 3478" -Status "warn" -LatencyMs $null `
+      -Summary "Cloud PC outbound UDP 3478 timed out ($($stunHostW365.err)); sessions will fall back to TCP 443." `
+      -Remediation "Allow outbound UDP 3478 from the Cloud PC / AVD subnet to 51.5.0.0/16 (world.relay.avd.microsoft.com) and bypass firewall/SWG UDP inspection." `
       -SoftCheck $true -IsHostOnly $true
   }
 
-  if ($EnabledPlugins -contains "teams") {
-    $teamsHostPkg = Get-AppxPackage -Name "MSTeams" | Select-Object -First 1
-    $teamsHostVer = if ($teamsHostPkg) { $teamsHostPkg.Version } else { $null }
-    $isWvdReg = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Teams" -ErrorAction SilentlyContinue).IsWVDEnvironment
-    $vcTeams = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("MSTEAMS", "MSTEAM1", "MSTEAM2")
-    $thIssues = New-Object System.Collections.Generic.List[string]
-    if (-not $teamsHostVer) {
-      [void]$thIssues.Add("New Microsoft Teams (MSTeams) package not detected on host")
-    } else {
-      $minHostVer = if ($vdaState.isVda) { "24295.605.3225.8804" } else { "24193.1805.3040.8975" }
-      if (-not (Compare-VersionAtLeast -Actual $teamsHostVer -Minimum $minHostVer)) {
-        [void]$thIssues.Add("Host Teams v$teamsHostVer is below SlimCore minimum $minHostVer")
-      }
-    }
-    if ((-not $vdaState.isVda -or $Profile -eq "W365") -and $isWvdReg -ne 1) {
-      [void]$thIssues.Add("HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment is not set to 1")
-    }
-    if ($vdaState.isVda -and -not $vcTeams.ok) {
-      [void]$thIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcTeams.missing -join ', ')")
-    }
-    $thStatus = if ($thIssues.Count -eq 0) { "pass" } else { "warn" }
-    $thSummary = if ($thIssues.Count -eq 0) {
-      "Teams SlimCore host prerequisites verified (MSTeams v$teamsHostVer)."
-    } else {
-      "Teams SlimCore host issue(s): $($thIssues -join '; ')."
-    }
-    if ($PluginTelemetry.Contains("teams")) { $PluginTelemetry["teams"]["hostReady"] = ($thStatus -eq "pass") }
-    Add-Check -Id "C-PLUGIN-TEAMS-SLIMCORE" -Category "client_host" -Name "Teams SlimCore Host & VDA Channels" `
-      -Target "MSTeams / IsWVDEnvironment / VCPolicies" -Protocol "VDI Host" -Status $thStatus -LatencyMs 0 `
-      -Summary $thSummary `
-      -Remediation "Update New Teams on the host (24193.1805.3040.8975+ W365 / 24295.605.3225.8804+ Citrix), set HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment=1 on W365/AVD, and allow MSTEAMS, MSTEAM1, MSTEAM2 in Citrix Studio." `
-      -SoftCheck $true -IsHostOnly $true
+  $tsPol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -ErrorAction SilentlyContinue
+  $udpDisabled = ($null -ne $tsPol) -and ($tsPol.SelectTransport -eq 1 -or $tsPol.fClientDisableUDP -eq 1)
+  $iceExplicitOff = ($null -ne $tsPol) -and ($tsPol.ICEPolicy -eq 1)
+  $rdpShortpathConfigured = (-not $udpDisabled) -and (-not $iceExplicitOff)
+  $w365HostIssues = New-Object System.Collections.Generic.List[string]
+  if ($udpDisabled) { [void]$w365HostIssues.Add("Terminal Services policy disables UDP transport (SelectTransport=1)") }
+  if ($iceExplicitOff) { [void]$w365HostIssues.Add("RDP Shortpath ICEPolicy explicitly disables Shortpath") }
+  if ($rdAgentSvc -and $rdAgentSvc.Status -ne "Running") { [void]$w365HostIssues.Add("AVD Agent service ($($rdAgentSvc.Name)) is $($rdAgentSvc.Status)") }
+
+  $w365CfgStatus = if ($w365HostIssues.Count -eq 0) { "pass" } else { "warn" }
+  $agentNote = if ($rdAgentSvc) { "$($rdAgentSvc.Name): $($rdAgentSvc.Status)" } else { "Standard Windows/Cloud PC RDP stack" }
+  $w365CfgSummary = if ($w365HostIssues.Count -eq 0) {
+    "W365 / AVD host UDP & Shortpath policies are not blocked ($agentNote)."
+  } else {
+    "W365 / AVD host config issue(s): $($w365HostIssues -join '; ')."
+  }
+  Add-Check -Id "C-W365-HOST-CONFIG" -Category "client_host" -Name "Cloud PC / AVD RDP Shortpath Config" `
+    -Target "Terminal Services Policy / RDAgent" -Protocol "VDI Host" -Status $w365CfgStatus -LatencyMs 0 `
+    -Summary $w365CfgSummary `
+    -Remediation "Ensure Terminal Services policy allows UDP/RDP Shortpath (avoid SelectTransport=1 or ICEPolicy=1) and confirm RDAgentBootLoader is running on AVD/Cloud PC hosts." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+# 5b. Citrix VDA Host Checks (ONLY when Profile is All or Citrix)
+if ($Profile -eq "All" -or $Profile -eq "Citrix") {
+  Test-TlsEndpoint -Id "C-CTX-REG-TLS" -Category "citrix_gateway" -Name "VDA Registration PoP (reg.c.nssvc.net)" `
+    -HostName "reg.c.nssvc.net" -Remediation "Allow VDA outbound TCP 443 to reg.c.nssvc.net (*.c.nssvc.net) without TLS inspection." -IsHostOnly $true
+  Test-TlsEndpoint -Id "C-CTX-HDXPLUS-REG" -Category "citrix_gateway" -Name "HDX Plus Cloud PC Registration" `
+    -HostName "api.cloud.com" -Remediation "Allow Cloud PC / VDA outbound TCP 443 to api.cloud.com (/cloudpcregistration) and *.apps.cloud.com." -IsHostOnly $true
+  Test-TlsEndpoint -Id "C-CTX-GW-TLS" -Category "citrix_gateway" -Name "VDA Outbound Citrix Gateway PoP TLS" `
+    -HostName "global.g.nssvc.net" -Remediation "Allow VDA outbound TCP 443 to *.g.nssvc.net without SSL inspection." -IsHostOnly $true
+  Test-CitrixDtlsUdp443 -Id "C-CTX-EDT-UDP443" -Category "citrix_gateway" -Name "VDA Outbound Citrix EDT (UDP 443)" `
+    -HostName "global.g.nssvc.net" -Remediation "Allow VDA outbound UDP 443 (DTLS 1.2) to *.g.nssvc.net for Rendezvous v2 EDT." -IsHostOnly $true
+
+  if (-not [string]::IsNullOrWhiteSpace($NetScalerFqdn)) {
+    Test-TlsEndpoint -Id "C-CTX-CUSTOM-NS-TLS" -Category "citrix_custom" -Name "VDA Outbound Custom NetScaler TLS" `
+      -HostName $NetScalerFqdn -Remediation "Allow VDA outbound TCP 443 to $NetScalerFqdn without TLS inspection." -IsHostOnly $true
   }
 
-  if ($EnabledPlugins -contains "webex") {
-    $vdi64 = (Get-ItemProperty "HKLM:\SOFTWARE\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
-    $vdi32 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
-    $vdiFlagOn = ($vdi64 -eq 1) -or ($vdi32 -eq 1)
-    $vcWebex = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CSCOMT", "CISCO") -AnyMatch $true
-    $whIssues = New-Object System.Collections.Generic.List[string]
-    if (-not $vdiFlagOn) { [void]$whIssues.Add("Webex NativeVDI VDIFeatureEnabled=1 registry value not detected") }
-    if ($vdaState.isVda -and -not $vcWebex.ok) { [void]$whIssues.Add("Citrix VirtualChannelWhiteList does not include CSCOMT or CISCO") }
-    $whStatus = if ($whIssues.Count -eq 0) { "pass" } else { "warn" }
-    $whSummary = if ($whIssues.Count -eq 0) {
-      "Webex VDI host configuration verified (VDIFeatureEnabled=1)."
-    } else {
-      "Webex VDI host issue(s): $($whIssues -join '; ')."
-    }
-    if ($PluginTelemetry.Contains("webex")) { $PluginTelemetry["webex"]["hostReady"] = ($whStatus -eq "pass") }
-    Add-Check -Id "C-PLUGIN-WEBEX" -Category "client_host" -Name "Webex VDI Host & Virtual Channels" `
-      -Target "Webex\NativeVDI / VCPolicies" -Protocol "VDI Host" -Status $whStatus -LatencyMs 0 `
-      -Summary $whSummary `
-      -Remediation "Install Webex App with ENABLEVDI=1, verify HKLM\SOFTWARE\Webex\NativeVDI\VDIFeatureEnabled=1, and allow CSCOMT/CISCO in Citrix Virtual Channel Allow List." `
-      -SoftCheck $true -IsHostOnly $true
-  }
+  $vdaReg = Get-ItemProperty "HKLM:\SOFTWARE\Citrix\VirtualDesktopAgent" -ErrorAction SilentlyContinue
+  $vdaUninstall = @(Get-UninstallMatches -RegexPattern "Citrix Virtual Delivery Agent|Citrix VDA|Citrix XenDesktop.*VDA")
+  $vdaVersion = if ($vdaReg.ProductVersion) { [string]$vdaReg.ProductVersion } elseif ($vdaReg.Version) { [string]$vdaReg.Version } elseif ($vdaUninstall.Count -gt 0) { [string]$vdaUninstall[0].DisplayVersion } else { $null }
+  $brokerSvc = Get-Service -Name "BrokerAgent" -ErrorAction SilentlyContinue
+  $vdaServiceStatus = if ($brokerSvc) { [string]$brokerSvc.Status } else { $null }
 
-  if ($EnabledPlugins -contains "remotedx") {
-    $cuHelper = Get-ChildItem "$env:ProgramFiles\Smart-X\ControlUpAgent" -Filter "cuAgentHelper.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-    $vcRdx = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CUEPUX")
-    $rhIssues = New-Object System.Collections.Generic.List[string]
-    if (-not $cuHelper) { [void]$rhIssues.Add("ControlUp Agent helper (cuAgentHelper.exe) not found") }
-    if ($vdaState.isVda -and -not $vcRdx.ok) { [void]$rhIssues.Add("Citrix VirtualChannelWhiteList missing CUEPUX") }
-    $rhStatus = if ($rhIssues.Count -eq 0) { "pass" } else { "warn" }
-    $rhSummary = if ($rhIssues.Count -eq 0) {
-      "ControlUp Agent & CUEPUX virtual channel host readiness verified."
-    } else {
-      "ControlUp RemoteDX host issue(s): $($rhIssues -join '; ')."
+  # Read-only Rendezvous v2 and HDX Direct policy/firewall checks
+  $icaPol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Citrix\ICAPolicies" -ErrorAction SilentlyContinue
+  if ($null -ne $icaPol) {
+    if ($null -ne $icaPol.RendezvousProtocol) {
+      $rendezvousV2Enabled = ([int]$icaPol.RendezvousProtocol -ge 2)
+    } elseif ($null -ne $icaPol.EnableRendezvous) {
+      $rendezvousV2Enabled = ([int]$icaPol.EnableRendezvous -eq 1)
     }
-    if ($PluginTelemetry.Contains("remotedx")) { $PluginTelemetry["remotedx"]["hostReady"] = ($rhStatus -eq "pass") }
-    Add-Check -Id "C-PLUGIN-REMOTEDX" -Category "client_host" -Name "ControlUp RemoteDX Host & CUEPUX Channel" `
-      -Target "ControlUpAgent / VCPolicies" -Protocol "VDI Host" -Status $rhStatus -LatencyMs 0 `
-      -Summary $rhSummary `
-      -Remediation "Ensure ControlUp Agent is installed on the host and add CUEPUX,C:\Program Files\Smart-X\ControlUpAgent\Version *\cuAgentHelper.exe to the Citrix Virtual Channel Allow List." `
-      -SoftCheck $true -IsHostOnly $true
   }
+  $hdxFwRules = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object {
+    ($_.DisplayName -match "HDX Direct|Citrix.*EDT|Citrix.*CGP|Citrix.*ICA") -and $_.Enabled -eq "True"
+  })
+  $hdxDirectFwReady = if ($vdaState.isVda) { ($hdxFwRules.Count -gt 0) } else { $null }
+
+  $vdaIssues = New-Object System.Collections.Generic.List[string]
+  if (-not $vdaState.isVda) {
+    [void]$vdaIssues.Add("Citrix Virtual Delivery Agent (VDA) not detected on this host")
+  } else {
+    if ($brokerSvc -and $brokerSvc.Status -ne "Running") {
+      [void]$vdaIssues.Add("Citrix Desktop Service (BrokerAgent) is $($brokerSvc.Status)")
+    }
+    if ($rendezvousV2Enabled -eq $false) {
+      [void]$vdaIssues.Add("Rendezvous v2 policy appears disabled in HKLM\SOFTWARE\Policies\Citrix\ICAPolicies")
+    }
+  }
+  $vdaCfgStatus = if ($vdaIssues.Count -eq 0) { "pass" } else { "warn" }
+  $vdaVerText = if ($vdaVersion) { "VDA v$vdaVersion" } else { "VDA detected" }
+  $vdaSvcLabel = if ($vdaServiceStatus) { $vdaServiceStatus } else { "installed" }
+  $rdvText = if ($rendezvousV2Enabled -eq $true) { "Rendezvous v2 enabled" } elseif ($rendezvousV2Enabled -eq $false) { "Rendezvous disabled" } else { "Rendezvous policy not set locally (Studio/DaaS managed)" }
+  $vdaCfgSummary = if ($vdaIssues.Count -eq 0) {
+    "$vdaVerText ($vdaSvcLabel). $rdvText."
+  } else {
+    "Citrix VDA host issue(s): $($vdaIssues -join '; ')."
+  }
+  Add-Check -Id "C-CTX-VDA-CONFIG" -Category "client_host" -Name "Citrix VDA, Rendezvous v2 & Firewall" `
+    -Target "BrokerAgent / ICAPolicies / Firewall" -Protocol "VDI Host" -Status $vdaCfgStatus -LatencyMs 0 `
+    -Summary $vdaCfgSummary `
+    -Remediation "Install/verify Citrix VDA, ensure BrokerAgent is Running, enable Rendezvous v2 in Citrix Studio/Web Studio, and verify VDA firewall rules allow HDX/EDT and HDX Direct." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+# 5c. Host-Side VDI Plugin & Virtual Channel Checks (strictly scoped by -Profile and -Plugins)
+$hostCheckCitrixVc = ($Profile -eq "All" -or $Profile -eq "Citrix") -and $vdaState.isVda
+$hostCheckW365Env = ($Profile -eq "W365") -or ($Profile -eq "All" -and (-not $vdaState.isVda -or $isCloudPcMarker -or $isAvdMarker))
+
+if ($EnabledPlugins -contains "zoom") {
+  $zoomHostInstall = (@(Get-UninstallMatches -RegexPattern "Zoom.*VDI" | Where-Object { $_.DisplayName -notmatch "Plugin" }).Count -gt 0) -or
+                     (Test-Path "$env:ProgramFiles\ZoomVDI\bin\Zoom.exe") -or
+                     (Test-Path "${env:ProgramFiles(x86)}\ZoomVDI\bin\Zoom.exe")
+  $vcZoom = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("ZOOMHDX", "ZOOMHDC", "ZOOMHDA", "ZOOMHDS", "ZOOMHDV")
+  $zhIssues = New-Object System.Collections.Generic.List[string]
+  if (-not $zoomHostInstall) { [void]$zhIssues.Add("Zoom VDI host client not detected") }
+  if ($hostCheckCitrixVc -and -not $vcZoom.ok) { [void]$zhIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcZoom.missing -join ', ')") }
+  $zhStatus = if ($zhIssues.Count -eq 0) { "pass" } else { "warn" }
+  $zhSummary = if ($zhIssues.Count -eq 0) {
+    if ($hostCheckCitrixVc) { "Zoom VDI host client installed and Citrix VirtualChannelWhiteList allows Zoom channels." } else { "Zoom VDI host client installed." }
+  } else {
+    "Zoom VDI host issue(s): $($zhIssues -join '; ')."
+  }
+  $PluginTelemetry["zoom"] = [ordered]@{
+    enabled   = $true
+    installed = [bool]$zoomHostInstall
+    hostReady = ($zhStatus -eq "pass")
+    detail    = $zhSummary
+  }
+  Add-Check -Id "C-PLUGIN-ZOOM" -Category "client_host" -Name "Zoom VDI Host & Virtual Channels" `
+    -Target "ZoomVDI / VCPolicies" -Protocol "VDI Host" -Status $zhStatus -LatencyMs 0 `
+    -Summary $zhSummary `
+    -Remediation "Install the Zoom VDI host client on the Cloud PC/VDA and allow ZOOMHDX, ZOOMHDC, ZOOMHDA, ZOOMHDS, ZOOMHDV (plus 1ZOOMAUS for plugin management) in Citrix Virtual Channel Allow List." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+if ($EnabledPlugins -contains "teams") {
+  $teamsHostPkg = Get-AppxPackage -Name "MSTeams" | Select-Object -First 1
+  $teamsHostVer = if ($teamsHostPkg) { $teamsHostPkg.Version } else { $null }
+  $isWvdReg = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Teams" -ErrorAction SilentlyContinue).IsWVDEnvironment
+  $vcTeams = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("MSTEAMS", "MSTEAM1", "MSTEAM2")
+  $thIssues = New-Object System.Collections.Generic.List[string]
+  if (-not $teamsHostVer) {
+    [void]$thIssues.Add("New Microsoft Teams (MSTeams) package not detected on host")
+  } else {
+    $minHostVer = if ($Profile -eq "Citrix" -or $hostCheckCitrixVc) { "24295.605.3225.8804" } else { "24193.1805.3040.8975" }
+    if (-not (Compare-VersionAtLeast -Actual $teamsHostVer -Minimum $minHostVer)) {
+      [void]$thIssues.Add("Host Teams v$teamsHostVer is below SlimCore minimum $minHostVer")
+    }
+  }
+  if ($hostCheckW365Env -and $isWvdReg -ne 1) {
+    [void]$thIssues.Add("HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment is not set to 1")
+  }
+  if ($hostCheckCitrixVc -and -not $vcTeams.ok) {
+    [void]$thIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcTeams.missing -join ', ')")
+  }
+  $thStatus = if ($thIssues.Count -eq 0) { "pass" } else { "warn" }
+  $thSummary = if ($thIssues.Count -eq 0) {
+    "Teams SlimCore host prerequisites verified (MSTeams v$teamsHostVer)."
+  } else {
+    "Teams SlimCore host issue(s): $($thIssues -join '; ')."
+  }
+  $PluginTelemetry["teams"] = [ordered]@{
+    enabled   = $true
+    installed = [bool](-not [string]::IsNullOrWhiteSpace($teamsHostVer))
+    version   = $teamsHostVer
+    hostReady = ($thStatus -eq "pass")
+    detail    = $thSummary
+  }
+  Add-Check -Id "C-PLUGIN-TEAMS-SLIMCORE" -Category "client_host" -Name "Teams SlimCore Host & VDA Channels" `
+    -Target "MSTeams / IsWVDEnvironment / VCPolicies" -Protocol "VDI Host" -Status $thStatus -LatencyMs 0 `
+    -Summary $thSummary `
+    -Remediation "Update New Teams on the host (24193.1805.3040.8975+ W365 / 24295.605.3225.8804+ Citrix), set HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment=1 on W365/AVD, and allow MSTEAMS, MSTEAM1, MSTEAM2 in Citrix Studio." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+if ($EnabledPlugins -contains "webex") {
+  $vdi64 = (Get-ItemProperty "HKLM:\SOFTWARE\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
+  $vdi32 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
+  $vdiFlagOn = ($vdi64 -eq 1) -or ($vdi32 -eq 1)
+  $vcWebex = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CSCOMT", "CISCO") -AnyMatch $true
+  $whIssues = New-Object System.Collections.Generic.List[string]
+  if (-not $vdiFlagOn) { [void]$whIssues.Add("Webex NativeVDI VDIFeatureEnabled=1 registry value not detected") }
+  if ($hostCheckCitrixVc -and -not $vcWebex.ok) { [void]$whIssues.Add("Citrix VirtualChannelWhiteList does not include CSCOMT or CISCO") }
+  $whStatus = if ($whIssues.Count -eq 0) { "pass" } else { "warn" }
+  $whSummary = if ($whIssues.Count -eq 0) {
+    "Webex VDI host configuration verified (VDIFeatureEnabled=1)."
+  } else {
+    "Webex VDI host issue(s): $($whIssues -join '; ')."
+  }
+  $PluginTelemetry["webex"] = [ordered]@{
+    enabled   = $true
+    installed = [bool]$vdiFlagOn
+    hostReady = ($whStatus -eq "pass")
+    detail    = $whSummary
+  }
+  Add-Check -Id "C-PLUGIN-WEBEX" -Category "client_host" -Name "Webex VDI Host & Virtual Channels" `
+    -Target "Webex\NativeVDI / VCPolicies" -Protocol "VDI Host" -Status $whStatus -LatencyMs 0 `
+    -Summary $whSummary `
+    -Remediation "Install Webex App with ENABLEVDI=1, verify HKLM\SOFTWARE\Webex\NativeVDI\VDIFeatureEnabled=1, and allow CSCOMT/CISCO in Citrix Virtual Channel Allow List." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+if ($EnabledPlugins -contains "remotedx") {
+  $cuHelper = Get-ChildItem "$env:ProgramFiles\Smart-X\ControlUpAgent" -Filter "cuAgentHelper.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+  $vcRdx = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CUEPUX")
+  $rhIssues = New-Object System.Collections.Generic.List[string]
+  if (-not $cuHelper) { [void]$rhIssues.Add("ControlUp Agent helper (cuAgentHelper.exe) not found") }
+  if ($hostCheckCitrixVc -and -not $vcRdx.ok) { [void]$rhIssues.Add("Citrix VirtualChannelWhiteList missing CUEPUX") }
+  $rhStatus = if ($rhIssues.Count -eq 0) { "pass" } else { "warn" }
+  $rhSummary = if ($rhIssues.Count -eq 0) {
+    "ControlUp Agent & CUEPUX virtual channel host readiness verified."
+  } else {
+    "ControlUp RemoteDX host issue(s): $($rhIssues -join '; ')."
+  }
+  $PluginTelemetry["remotedx"] = [ordered]@{
+    enabled   = $true
+    installed = [bool]($null -ne $cuHelper)
+    hostReady = ($rhStatus -eq "pass")
+    detail    = $rhSummary
+  }
+  Add-Check -Id "C-PLUGIN-REMOTEDX" -Category "client_host" -Name "ControlUp RemoteDX Host & CUEPUX Channel" `
+    -Target "ControlUpAgent / VCPolicies" -Protocol "VDI Host" -Status $rhStatus -LatencyMs 0 `
+    -Summary $rhSummary `
+    -Remediation "Ensure ControlUp Agent is installed on the host and add CUEPUX,C:\Program Files\Smart-X\ControlUpAgent\Version *\cuAgentHelper.exe to the Citrix Virtual Channel Allow List." `
+    -SoftCheck $true -IsHostOnly $true
+}
+
+$hostClientPayload = [ordered]@{
+  osName                 = $osCaption
+  osBuild                = $osBuild
+  deviceHostname         = $env:COMPUTERNAME
+  hostType               = $hostType
+  pathMtu                = $pathMtu
+  vpnOrSwgDetected       = $vpnList
+  proxyConfigured        = [bool]$proxyEnabled
+  proxyPacUrl            = $pacUrl
+  vdaVersion             = $vdaVersion
+  vdaServiceStatus       = $vdaServiceStatus
+  rendezvousV2Enabled    = $rendezvousV2Enabled
+  hdxDirectFirewallReady = $hdxDirectFwReady
+  rdpShortpathConfigured = $rdpShortpathConfigured
+  avdAgentStatus         = $avdAgentStatus
+  plugins                = $PluginTelemetry
+}
 }
 
 $CompletedAt = (Get-Date).ToUniversalTime().ToString("o")
-$sources = if ($HostMode) { @("local_script", "host_script") } else { @("local_script") }
+$sources = if ($HostMode) { @("host_script") } else { @("local_script") }
 
 $report = [ordered]@{
   schemaVersion = "1.0"
@@ -1068,7 +1278,7 @@ $report = [ordered]@{
   }
   edge          = $null
   speed         = $null
-  webrtc        = if ($stunResults.Count -gt 0) {
+  webrtc        = if (-not $HostMode -and $stunResults.Count -gt 0) {
     [ordered]@{
       natType      = $natType
       reflexiveIps = @()
@@ -1077,30 +1287,34 @@ $report = [ordered]@{
       stunResults  = $stunResults
     }
   } else { $null }
-  localClient   = [ordered]@{
-    osName                 = $osCaption
-    osBuild                = $osBuild
-    deviceHostname         = $env:COMPUTERNAME
-    wifiBand               = $wifiBand
-    wifiChannel            = $wifiChannel
-    wifiSignalPct          = $wifiSignal
-    wifiLinkMbps           = $wifiLink
-    gatewayRttMs           = $gwRttMs
-    pathMtu                = $pathMtu
-    vpnOrSwgDetected       = $vpnList
-    proxyConfigured        = [bool]$proxyEnabled
-    proxyPacUrl            = $pacUrl
-    windowsAppVersion      = $winAppVer
-    citrixWorkspaceVersion = $cwaVer
-    teamsOptimizationReady = $teamsOptReady
-    plugins                = $PluginTelemetry
-    hostMode               = [bool]$HostMode
-  }
+  localClient   = if (-not $HostMode) {
+    [ordered]@{
+      osName                 = $osCaption
+      osBuild                = $osBuild
+      deviceHostname         = $env:COMPUTERNAME
+      wifiBand               = $wifiBand
+      wifiChannel            = $wifiChannel
+      wifiSignalPct          = $wifiSignal
+      wifiLinkMbps           = $wifiLink
+      gatewayRttMs           = $gwRttMs
+      pathMtu                = $pathMtu
+      vpnOrSwgDetected       = $vpnList
+      proxyConfigured        = [bool]$proxyEnabled
+      proxyPacUrl            = $pacUrl
+      windowsAppVersion      = $winAppVer
+      citrixWorkspaceVersion = $cwaVer
+      teamsOptimizationReady = $teamsOptReady
+      plugins                = $PluginTelemetry
+      hostMode               = $false
+    }
+  } else { $null }
+  hostClient    = $hostClientPayload
   checks        = $Checks
 }
 
 $json = $report | ConvertTo-Json -Depth 8 -Compress
-$outFile = Join-Path (Get-Location) "w365check-results.json"
+$outFileName = if ($HostMode) { "w365check-host-results.json" } else { "w365check-results.json" }
+$outFile = Join-Path (Get-Location) $outFileName
 if (Test-Path -LiteralPath $outFile) {
   $existingItem = Get-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
   if ($existingItem -and (($existingItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
@@ -1138,12 +1352,13 @@ if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [s
     Write-Host "Auto-upload skipped: -ApiBase must be https://w365check.tylermiranda.com." -ForegroundColor Red
     exit 1
   }
-  $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/$Session"
-  Write-Host "Uploading ephemeral results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
+  $slot = if ($HostMode) { "host" } else { "client" }
+  $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/$Session?slot=$slot"
+  Write-Host "Uploading ephemeral $slot results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
   try {
     $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15
     if ($resp.ok) {
-      Write-Host "Uploaded! Check your open browser tab to view the merged report." -ForegroundColor Green
+      Write-Host "Uploaded ($slot)! Check your open browser tab to view the merged report." -ForegroundColor Green
       exit 0
     }
   } catch {

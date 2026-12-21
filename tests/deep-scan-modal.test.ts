@@ -142,6 +142,7 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain("-Token");
     expect(html).toContain("random temporary mailbox ID");
     expect(html).toContain("one-time write key");
+    expect(html).toContain("Cloud PC / VDA");
     expect(html).toContain("Paste into PowerShell (15-min live token included)");
     expect(html).toContain("0123456789abcdef0123456789abcdef");
     expect(html).toContain('id="deep-scan-dont-ask"');
@@ -197,5 +198,18 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain("Listening for script upload");
     expect(html).toContain("Copied!");
     expect(html).toContain('id="deep-scan-dont-ask" checked');
+  });
+
+  it("falls back cleanly to Windows .ps1 in the modal if the right rail is on the host tab", () => {
+    const html = renderDeepScanDialogInner(
+      makePrompt(),
+      makeCompanion({ osTab: "host" }),
+      "all",
+      "",
+      "",
+    );
+    expect(html).toContain("Show exact script (w365check.ps1)");
+    expect(html).toContain("Paste into PowerShell");
+    expect(html).not.toContain("-HostMode");
   });
 });

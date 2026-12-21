@@ -83,7 +83,8 @@ export function renderDeepScanDialogInner(
   workspaceFqdn: string,
   netscalerFqdn: string,
 ): string {
-  const isWindows = companion.osTab === "windows";
+  const modalOsTab: "windows" | "macos" = companion.osTab === "macos" ? "macos" : "windows";
+  const isWindows = modalOsTab === "windows";
   const hash = isWindows ? SCRIPT_HASHES.ps1 : SCRIPT_HASHES.sh;
   const fileName = isWindows ? "w365check.ps1" : "w365check.sh";
   const scriptPath = isWindows ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
@@ -94,7 +95,7 @@ export function renderDeepScanDialogInner(
   const offlineFlag = isWindows ? "-NoUpload" : "--no-upload";
 
   const oneLiner = buildHomeOneLiner(
-    companion.osTab,
+    modalOsTab,
     companion.session,
     profile,
     workspaceFqdn,
@@ -102,7 +103,7 @@ export function renderDeepScanDialogInner(
     companion.selectedPlugins,
   );
   const manualCmd = buildCompanionCommand(
-    companion.osTab,
+    modalOsTab,
     companion.session,
     profile,
     workspaceFqdn,
@@ -186,7 +187,7 @@ export function renderDeepScanDialogInner(
 
       <p class="deep-scan-token-note">
         <strong>What are <code class="mono">${sessionFlag}</code> &amp; <code class="mono">${tokenFlag}</code>?</strong>
-        <code class="mono">${sessionFlag}</code> is a random temporary mailbox ID for this browser tab, and <code class="mono">${tokenFlag}</code> is a one-time write key so only your script can post results to it. Neither identifies you or your device; both expire in 15 minutes and delete as soon as your results merge.
+        <code class="mono">${sessionFlag}</code> is a random temporary mailbox ID for this browser tab, and <code class="mono">${tokenFlag}</code> is a one-time write key so only your script can post results to it. Neither identifies you or your device; each payload is scrubbed immediately on merge, and the same 15-minute token stays active so you can also run the <strong>Cloud PC / VDA</strong> tab inside your virtual desktop.
       </p>
 
       ${

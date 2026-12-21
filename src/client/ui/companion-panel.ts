@@ -13,12 +13,18 @@ const DEFAULT_ORIGIN = "https://w365check.tylermiranda.com";
 const SAFE_SESSION_ID_RE = /^[a-f0-9]{16,64}$/i;
 const SAFE_WRITE_TOKEN_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
+export type CompanionTab = "windows" | "macos" | "host";
+
 export interface CompanionUiState {
-  osTab: "windows" | "macos";
+  osTab: CompanionTab;
   selectedPlugins: PluginCheckId[];
   session: SessionCreateResponse | null;
   polling: boolean;
   mergedNotice: string | null;
+  clientMerged?: boolean;
+  hostMerged?: boolean;
+  clientCheckCount?: number;
+  hostCheckCount?: number;
   showSource: boolean;
   sourceCode: string | null;
   showOneLiner: boolean;
@@ -83,7 +89,7 @@ function safeProfileArg(profile: ProtocolProfile): ProtocolProfile {
 }
 
 export function buildCompanionCommand(
-  osTab: "windows" | "macos",
+  osTab: CompanionTab,
   session: SessionCreateResponse | null,
   profile: ProtocolProfile,
   workspaceFqdn: string,
@@ -97,11 +103,14 @@ export function buildCompanionCommand(
   const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
   const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
 
-  if (osTab === "windows") {
+  if (osTab === "windows" || osTab === "host") {
     const parts = [
       `powershell -ExecutionPolicy Bypass -File "$HOME\\Downloads\\w365check.ps1"`,
-      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
     ];
+    if (osTab === "host") parts.push(`-HostMode`);
+    parts.push(
+      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
+    );
     if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
     if (safeSession) {
       parts.push(`-Session ${safeSession.sessionId}`, `-Token ${safeSession.writeToken}`);
@@ -109,7 +118,7 @@ export function buildCompanionCommand(
         parts.push(`-ApiBase "${origin}"`);
       }
     }
-    if (safeWs) parts.push(`-WorkspaceFqdn ${safeWs}`);
+    if (safeWs && osTab !== "host") parts.push(`-WorkspaceFqdn ${safeWs}`);
     if (safeNs) parts.push(`-NetScalerFqdn ${safeNs}`);
     return parts.join(" ");
   }
@@ -131,7 +140,7 @@ export function buildCompanionCommand(
 }
 
 export function buildHomeOneLiner(
-  osTab: "windows" | "macos",
+  osTab: CompanionTab,
   session: SessionCreateResponse | null,
   profile: ProtocolProfile,
   workspaceFqdn = "",
@@ -145,12 +154,15 @@ export function buildHomeOneLiner(
   const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
   const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
 
-  if (osTab === "windows") {
+  if (osTab === "windows" || osTab === "host") {
     const parts = [
       `irm ${origin}/scripts/w365check.ps1 -OutFile $env:TEMP\\w365check.ps1;`,
       `powershell -ExecutionPolicy Bypass -File $env:TEMP\\w365check.ps1`,
-      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
     ];
+    if (osTab === "host") parts.push(`-HostMode`);
+    parts.push(
+      `-Profile ${safeProfile === "w365" ? "W365" : safeProfile === "citrix" ? "Citrix" : "All"}`,
+    );
     if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
     if (safeSession) {
       parts.push(`-Session ${safeSession.sessionId}`, `-Token ${safeSession.writeToken}`);
@@ -158,7 +170,7 @@ export function buildHomeOneLiner(
         parts.push(`-ApiBase "${origin}"`);
       }
     }
-    if (safeWs) parts.push(`-WorkspaceFqdn ${safeWs}`);
+    if (safeWs && osTab !== "host") parts.push(`-WorkspaceFqdn ${safeWs}`);
     if (safeNs) parts.push(`-NetScalerFqdn ${safeNs}`);
     return parts.join(" ");
   }
@@ -176,16 +188,81 @@ export function buildHomeOneLiner(
   return `tmp=$(mktemp) && curl -fsSL ${origin}/scripts/w365check.sh -o "$tmp" && bash "$tmp" ${runArgs.join(" ")}; rm -f "$tmp"`;
 }
 
+function profileDisplayLabel(profile: ProtocolProfile): string {
+  if (profile === "w365") return "Windows 365";
+  if (profile === "citrix") return "Citrix HDX Plus";
+  return "W365 + Citrix";
+}
+
+function renderDualSlotStatus(state: CompanionUiState): string {
+  const clientDone = Boolean(state.clientMerged);
+  const hostDone = Boolean(state.hostMerged);
+  const anyMerged = clientDone || hostDone || Boolean(state.mergedNotice);
+
+  if (!state.polling && !anyMerged) return "";
+
+  const clientDot = clientDone ? "pass" : state.polling ? "running" : "info";
+  const clientStatusText = clientDone
+    ? `Merged${state.clientCheckCount ? ` (${state.clientCheckCount} checks)` : ""}`
+    : state.polling
+      ? "Listening..."
+      : "Not run yet";
+
+  const hostDot = hostDone ? "pass" : state.polling ? "running" : "info";
+  const hostStatusText = hostDone
+    ? `Merged${state.hostCheckCount ? ` (${state.hostCheckCount} checks)` : ""}`
+    : state.polling
+      ? clientDone
+        ? "Listening (same 15m token)..."
+        : "Listening..."
+      : "Optional · same token";
+
+  return `
+    <div class="dual-slot-strip${anyMerged ? " has-merged" : ""}" role="status" aria-live="polite">
+      <div class="dual-slot-row">
+        <span class="dual-slot-name">
+          <span class="status-dot ${clientDot}"></span>
+          Local Device
+        </span>
+        <span class="dual-slot-meta mono">${escapeHtml(clientStatusText)}</span>
+      </div>
+      <div class="dual-slot-row">
+        <span class="dual-slot-name">
+          <span class="status-dot ${hostDot}"></span>
+          Cloud PC / VDA
+        </span>
+        <span class="dual-slot-meta mono">${escapeHtml(hostStatusText)}</span>
+      </div>
+      ${
+        anyMerged
+          ? `<div class="dual-slot-footer">
+              <span class="dual-slot-note">${
+                clientDone && hostDone
+                  ? "End-to-end local + host checks merged."
+                  : clientDone
+                    ? "Switch to Cloud PC / VDA tab to fill in host results with this same token."
+                    : "Host results merged. Run Windows or macOS tab on your local PC with this same token."
+              }</span>
+              <button type="button" class="session-jump-btn" id="btn-jump-scorecard">Scorecard &uarr;</button>
+            </div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 export function renderCompanionCard(
   state: CompanionUiState,
   profile: ProtocolProfile,
   workspaceFqdn: string,
   netscalerFqdn: string,
 ): string {
-  const hash = state.osTab === "windows" ? SCRIPT_HASHES.ps1 : SCRIPT_HASHES.sh;
-  const scriptPath = state.osTab === "windows" ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
-  const fileName = state.osTab === "windows" ? "w365check.ps1" : "w365check.sh";
-  const shellName = state.osTab === "windows" ? "PowerShell" : "Terminal";
+  const isMac = state.osTab === "macos";
+  const isHost = state.osTab === "host";
+  const hash = isMac ? SCRIPT_HASHES.sh : SCRIPT_HASHES.ps1;
+  const scriptPath = isMac ? "/scripts/w365check.sh" : "/scripts/w365check.ps1";
+  const fileName = isMac ? "w365check.sh" : "w365check.ps1";
+  const shellName = isMac ? "Terminal" : "PowerShell";
   const oneLiner = buildHomeOneLiner(
     state.osTab,
     state.session,
@@ -204,24 +281,33 @@ export function renderCompanionCard(
   );
   const selectedSet = new Set(state.selectedPlugins);
 
+  const introCopy = isHost
+    ? `Run inside your Windows 365 Cloud PC or Citrix VDA using the same 15-minute token. Runs only ${profileDisplayLabel(profile)} host checks & selected VDI plugins without overwriting your local device results.`
+    : "Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, client versions, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs.";
+
+  const cmdPrompt = isHost
+    ? `Paste into PowerShell inside your Cloud PC / VDA. Uses the same 15-min token to merge host results live${state.session ? " (token included)" : ""}.`
+    : `Copy and paste into ${shellName}. Downloads, runs, and uploads results back here automatically${state.session ? " (15-min token included)" : ""}.`;
+
   return `
-    <section class="rail-card" id="companion-section" data-tour-target="companion" aria-label="Deep Local Script">
+    <section class="rail-card" id="companion-section" data-tour-target="companion" aria-label="Deep Local and Cloud PC Script">
       <div class="rail-head">
-        <h3 class="rail-title">Deep Local Script</h3>
+        <h3 class="rail-title">Deep Local &amp; VDI Script</h3>
         <span class="sha-badge" title="SHA-256: ${escapeHtml(hash)}">SHA-256 ${escapeHtml(hash.slice(0, 8))}</span>
       </div>
       <p style="margin:0 0 12px; font-size:13px; color:var(--muted);">
-        Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, client versions, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs.
+        ${escapeHtml(introCopy)}
       </p>
 
-      <div class="underline-tabs" role="tablist">
-        <button type="button" role="tab" data-script-os="windows" class="${state.osTab === "windows" ? "active" : ""}">Windows .ps1</button>
-        <button type="button" role="tab" data-script-os="macos" class="${state.osTab === "macos" ? "active" : ""}">macOS .sh</button>
+      <div class="underline-tabs companion-tabs" role="tablist">
+        <button type="button" role="tab" aria-selected="${state.osTab === "windows" ? "true" : "false"}" data-script-os="windows" class="${state.osTab === "windows" ? "active" : ""}">Windows .ps1</button>
+        <button type="button" role="tab" aria-selected="${state.osTab === "macos" ? "true" : "false"}" data-script-os="macos" class="${state.osTab === "macos" ? "active" : ""}">macOS .sh</button>
+        <button type="button" role="tab" aria-selected="${state.osTab === "host" ? "true" : "false"}" data-script-os="host" class="${state.osTab === "host" ? "active" : ""}">Cloud PC / VDA</button>
       </div>
 
       <div class="plugin-picker" role="group" aria-label="Optional VDI plugin checks">
         <div class="plugin-picker-head">
-          <span class="plugin-picker-title">Optional Plugin Checks</span>
+          <span class="plugin-picker-title">${isHost ? "Host Plugin & Channel Checks" : "Optional Plugin Checks"}</span>
           <span class="plugin-picker-hint">Default: Zoom + Teams</span>
         </div>
         <div class="plugin-pill-grid">
@@ -238,7 +324,7 @@ export function renderCompanionCard(
       </div>
 
       <p style="margin:0 0 6px; font-size:12px; color:var(--muted);">
-        Copy and paste into ${shellName}. Downloads, runs, and uploads results back here automatically${state.session ? " (15-min token included)" : ""}.
+        ${escapeHtml(cmdPrompt)}
       </p>
       <div class="cmd-box">
         <code class="cmd-code" id="companion-cmd-text">${escapeHtml(oneLiner)}</code>
@@ -256,29 +342,14 @@ export function renderCompanionCard(
         </button>
       </div>
 
-      ${
-        state.polling
-          ? `<div class="session-banner">
-              <span class="status-dot running"></span>
-              <span>Listening for script upload (15-min ephemeral D1 token). Results merge live here.</span>
-            </div>`
-          : ""
-      }
-
-      ${
-        state.mergedNotice
-          ? `<div class="session-banner session-banner-merged">
-              <div style="display:flex; align-items:center; gap:8px; min-width:0;">
-                <span class="status-dot pass"></span>
-                <span>${escapeHtml(state.mergedNotice)}</span>
-              </div>
-              <button type="button" class="session-jump-btn" id="btn-jump-scorecard">Scorecard &uarr;</button>
-            </div>`
-          : ""
-      }
+      ${renderDualSlotStatus(state)}
 
       <details style="margin-top:12px; font-size:12.5px; color:var(--muted);">
-        <summary style="cursor:pointer; font-weight:600; color:var(--muted);">Download &amp; verify first (managed / corporate PCs)</summary>
+        <summary style="cursor:pointer; font-weight:600; color:var(--muted);">${
+          isHost
+            ? "Download &amp; verify first (managed / corporate Cloud PCs)"
+            : "Download &amp; verify first (managed / corporate PCs)"
+        }</summary>
         <div style="margin-top:8px;">
           <div style="margin-bottom:8px;">
             <a class="btn btn-secondary btn-sm" href="${scriptPath}" download="${fileName}">Download ${fileName}</a>

@@ -97,7 +97,10 @@ function createMockD1() {
       id: string;
       write_token_hash: string;
       status: "pending" | "ready";
+      client_consumed: number;
       payload_json: string | null;
+      host_status: "pending" | "ready" | "consumed";
+      host_payload_json: string | null;
       created_at: number;
       expires_at: number;
     }
@@ -141,10 +144,23 @@ function createMockD1() {
         id,
         write_token_hash: hash,
         status: "pending",
+        client_consumed: 0,
         payload_json: null,
+        host_status: "pending",
+        host_payload_json: null,
         created_at: created,
         expires_at: expires,
       });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.includes("UPDATE sessions SET host_status = 'ready'")) {
+      const [payload, id, nowSec] = bindings as [string, string, number];
+      const row = sessions.get(id);
+      if (!row || row.expires_at <= nowSec || row.host_status !== "pending") {
+        return { success: true, meta: { changes: 0 } };
+      }
+      row.host_status = "ready";
+      row.host_payload_json = payload;
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.includes("UPDATE sessions SET status = 'ready'")) {
@@ -156,6 +172,22 @@ function createMockD1() {
       }
       row.status = "ready";
       row.payload_json = payload;
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (sql.includes("SET client_consumed = ?")) {
+      const [nextClientConsumed, , nextHostStatus, , id] = bindings as [
+        number,
+        number,
+        "pending" | "ready" | "consumed",
+        string,
+        string,
+      ];
+      const row = sessions.get(id);
+      if (!row) return { success: true, meta: { changes: 0 } };
+      row.client_consumed = nextClientConsumed;
+      if (nextClientConsumed === 1) row.payload_json = null;
+      row.host_status = nextHostStatus;
+      if (nextHostStatus === "consumed") row.host_payload_json = null;
       return { success: true, meta: { changes: 1 } };
     }
     if (sql.includes("DELETE FROM sessions WHERE id = ?")) {
@@ -504,7 +536,7 @@ describe("Worker Edge, Speed & Health routes", () => {
 });
 
 describe("Worker D1 Ephemeral Sessions", () => {
-  it("supports create -> upload -> strongly consistent consume lifecycle", async () => {
+  it("supports dual-slot same-token create -> client -> host -> scrub & delete lifecycle", async () => {
     const { env, mock } = makeEnv();
     const createRes = await handleCreateSession(env);
     expect(createRes.status).toBe(201);
@@ -519,13 +551,20 @@ describe("Worker D1 Ephemeral Sessions", () => {
       env,
       sessionId,
     );
-    expect(((await pendingRes.json()) as { status: string }).status).toBe("pending");
+    const pendingBody = (await pendingRes.json()) as {
+      status: string;
+      clientStatus: string;
+      hostStatus: string;
+    };
+    expect(pendingBody.status).toBe("pending");
+    expect(pendingBody.clientStatus).toBe("pending");
+    expect(pendingBody.hostStatus).toBe("pending");
 
     const uploadRes = await handleUploadSession(
-      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}`, {
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=client`, {
         method: "PUT",
         headers: { "X-Write-Token": writeToken },
-        body: JSON.stringify({ schemaVersion: "1.0", checks: [] }),
+        body: JSON.stringify({ schemaVersion: "1.0", context: { sources: ["local_script"] }, checks: [] }),
       }),
       env,
       sessionId,
@@ -537,16 +576,166 @@ describe("Worker D1 Ephemeral Sessions", () => {
       env,
       sessionId,
     );
-    const readyBody = (await readyRes.json()) as { status: string; payload: { schemaVersion: string } };
+    const readyBody = (await readyRes.json()) as {
+      status: string;
+      clientStatus: string;
+      hostStatus: string;
+      payload?: { schemaVersion: string };
+      hostPayload?: unknown;
+    };
     expect(readyBody.status).toBe("ready");
-    expect(readyBody.payload.schemaVersion).toBe("1.0");
+    expect(readyBody.clientStatus).toBe("ready");
+    expect(readyBody.hostStatus).toBe("pending");
+    expect(readyBody.payload?.schemaVersion).toBe("1.0");
+    expect(readyBody.hostPayload).toBeUndefined();
 
-    const afterConsume = await handleGetSession(
+    // After consuming client slot, client payload is scrubbed immediately, while session stays open for host slot
+    const betweenSlots = await handleGetSession(
       new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}`),
       env,
       sessionId,
     );
-    expect(afterConsume.status).toBe(404);
+    expect(betweenSlots.status).toBe(200);
+    const betweenBody = (await betweenSlots.json()) as {
+      status: string;
+      clientStatus: string;
+      hostStatus: string;
+      payload?: unknown;
+    };
+    expect(betweenBody.status).toBe("pending");
+    expect(betweenBody.clientStatus).toBe("consumed");
+    expect(betweenBody.hostStatus).toBe("pending");
+    expect(betweenBody.payload).toBeUndefined();
+
+    // Re-uploading client slot is rejected with 409 Conflict
+    const dupClientRes = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=client`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({ schemaVersion: "1.0", checks: [] }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(dupClientRes.status).toBe(409);
+
+    // Same sessionId & writeToken succeeds for Cloud PC / VDA host slot
+    const hostUploadRes = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=host`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({
+          schemaVersion: "1.0",
+          context: { sources: ["host_script"] },
+          hostClient: { hostType: "citrix_vda", vdaVersion: "2402" },
+          checks: [],
+        }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(hostUploadRes.status).toBe(200);
+
+    // Duplicate host slot upload rejected with 409
+    const dupHostRes = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=host`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({ schemaVersion: "1.0", checks: [] }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(dupHostRes.status).toBe(409);
+
+    // Consuming the second slot returns hostPayload and deletes the session row immediately
+    const hostReadyRes = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?consume=1`),
+      env,
+      sessionId,
+    );
+    const hostReadyBody = (await hostReadyRes.json()) as {
+      status: string;
+      clientStatus: string;
+      hostStatus: string;
+      hostPayload?: { hostClient: { hostType: string } };
+    };
+    expect(hostReadyBody.status).toBe("ready");
+    expect(hostReadyBody.clientStatus).toBe("consumed");
+    expect(hostReadyBody.hostStatus).toBe("ready");
+    expect(hostReadyBody.hostPayload?.hostClient.hostType).toBe("citrix_vda");
+
+    const afterBothConsumed = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}`),
+      env,
+      sessionId,
+    );
+    expect(afterBothConsumed.status).toBe(404);
+  });
+
+  it("supports host-first upload order and infers host slot when ?slot is omitted", async () => {
+    const { env } = makeEnv();
+    const createRes = await handleCreateSession(env);
+    const { sessionId, writeToken } = (await createRes.json()) as {
+      sessionId: string;
+      writeToken: string;
+    };
+
+    const hostFirst = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({
+          schemaVersion: "1.0",
+          context: { sources: ["host_script"] },
+          hostClient: { hostType: "w365_cloud_pc" },
+          checks: [],
+        }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(hostFirst.status).toBe(200);
+    expect(((await hostFirst.json()) as { slot: string }).slot).toBe("host");
+
+    const badSlot = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=invalid`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({ checks: [] }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(badSlot.status).toBe(400);
+
+    const clientSecond = await handleUploadSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?slot=client`, {
+        method: "PUT",
+        headers: { "X-Write-Token": writeToken },
+        body: JSON.stringify({ schemaVersion: "1.0", context: { sources: ["local_script"] }, checks: [] }),
+      }),
+      env,
+      sessionId,
+    );
+    expect(clientSecond.status).toBe(200);
+
+    // Consuming when both slots are ready returns both payloads and deletes row
+    const bothRes = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}?consume=1`),
+      env,
+      sessionId,
+    );
+    const bothBody = (await bothRes.json()) as { payload?: unknown; hostPayload?: unknown };
+    expect(bothBody.payload).toBeTruthy();
+    expect(bothBody.hostPayload).toBeTruthy();
+
+    const gone = await handleGetSession(
+      new Request(`${TEST_ORIGIN}/api/sessions/${sessionId}`),
+      env,
+      sessionId,
+    );
+    expect(gone.status).toBe(404);
   });
 
   it("rejects invalid write token with 403 and oversized payload with 413", async () => {
@@ -767,6 +956,43 @@ describe("IPv6 /64 Rate-Limit Normalization", () => {
 describe("Worker AI Guardrails, Budgets & Cache", () => {
   it("estimates llama-3.1-8b-instruct-fp8-fast neurons using official rates", () => {
     expect(estimateNeurons(1000, 500)).toBe(22);
+  });
+
+  it("validates and renders hostClient telemetry and up to 50 checks in AI snapshots", () => {
+    const snap = sampleSnapshot();
+    snap.hostClient = {
+      osName: "Windows 11 Enterprise",
+      hostType: "citrix_vda",
+      pathMtu: 1500,
+      vpnOrSwgDetected: [],
+      proxyConfigured: false,
+      vdaVersion: "2402.0.100",
+      vdaServiceStatus: "Running",
+      rendezvousV2Enabled: true,
+      hdxDirectFirewallReady: true,
+      rdpShortpathConfigured: null,
+      avdAgentStatus: null,
+    };
+    for (let i = 1; i <= 40; i++) {
+      snap.checks.push({
+        id: `C-TEST-${i}`,
+        category: "citrix_gateway",
+        status: "pass",
+        protocol: "TCP 443",
+        tlsInspection: "direct",
+        latencyMs: 12,
+        target: "reg.c.nssvc.net",
+        hostOnly: true,
+      });
+    }
+    const res = validateAndRenderSnapshot(snap);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.snapshot.hostClient?.hostType).toBe("citrix_vda");
+      expect(res.canonicalSummary).toContain("Host (Cloud PC / VDA): type=citrix_vda");
+      expect(res.canonicalSummary).toContain("vda=2402.0.100");
+      expect(res.canonicalSummary).toContain("rdv2=on");
+    }
   });
 
   it("rejects missing/evil Origin with 403 origin_forbidden and non-JSON Content-Type with 415", async () => {

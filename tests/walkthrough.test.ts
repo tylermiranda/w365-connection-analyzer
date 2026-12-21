@@ -182,26 +182,34 @@ describe("Walkthrough Popover HTML & Target Anchor Regressions", () => {
     expect(lastRunning).toContain("Running...");
   });
 
+  it("mentions Cloud PC / VDA and shared 15-minute session token in Step 3", () => {
+    const companionStep = WALKTHROUGH_STEPS.find((s) => s.id === "companion");
+    expect(companionStep?.title).toContain("Cloud PC / VDA");
+    expect(companionStep?.body).toContain("Cloud PC / VDA");
+    expect(companionStep?.body).toContain("same 15-minute token");
+    expect(companionStep?.badge).toContain("Cloud PC / VDA");
+  });
+
   it("emits data-tour-target anchors on verdict, companion, and assistant sections", () => {
     expect(renderVerdictAndSchematic(null, null, false)).toContain('data-tour-target="verdict"');
 
-    expect(
-      renderCompanionCard(
-        {
-          osTab: "windows",
-          selectedPlugins: [...DEFAULT_ENABLED_PLUGINS],
-          session: null,
-          polling: false,
-          mergedNotice: null,
-          showSource: false,
-          sourceCode: null,
-          showOneLiner: false,
-        },
-        "all",
-        "",
-        "",
-      ),
-    ).toContain('data-tour-target="companion"');
+    const companionHtml = renderCompanionCard(
+      {
+        osTab: "windows",
+        selectedPlugins: [...DEFAULT_ENABLED_PLUGINS],
+        session: null,
+        polling: false,
+        mergedNotice: null,
+        showSource: false,
+        sourceCode: null,
+        showOneLiner: false,
+      },
+      "all",
+      "",
+      "",
+    );
+    expect(companionHtml).toContain('data-tour-target="companion"');
+    expect(companionHtml).toContain('data-script-os="host"');
 
     expect(
       renderAiAndExportCard(

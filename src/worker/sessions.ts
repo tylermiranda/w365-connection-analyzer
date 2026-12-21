@@ -1,4 +1,8 @@
-import type { SessionCreateResponse, SessionGetResponse } from "../shared/types";
+import type {
+  SessionCreateResponse,
+  SessionGetResponse,
+  SessionSlotStatus,
+} from "../shared/types";
 import {
   jsonResponse,
   normalizeRateLimitIp,
@@ -150,6 +154,24 @@ export async function handleCreateSession(
   return jsonResponse(response, 201);
 }
 
+function inferUploadSlot(parsed: Record<string, unknown>): "client" | "host" {
+  const ctx = parsed.context;
+  if (ctx && typeof ctx === "object" && !Array.isArray(ctx)) {
+    const sources = (ctx as Record<string, unknown>).sources;
+    if (
+      Array.isArray(sources) &&
+      sources.length > 0 &&
+      sources.every((s) => s === "host_script")
+    ) {
+      return "host";
+    }
+  }
+  if (parsed.hostClient && typeof parsed.hostClient === "object" && !parsed.localClient) {
+    return "host";
+  }
+  return "client";
+}
+
 export async function handleUploadSession(
   request: Request,
   env: WorkerEnv,
@@ -158,6 +180,14 @@ export async function handleUploadSession(
   if (!SESSION_ID_PATTERN.test(sessionId)) {
     return jsonResponse({ ok: false, error: "Invalid session ID." }, 400);
   }
+
+  const url = new URL(request.url);
+  const rawSlot = url.searchParams.get("slot")?.trim().toLowerCase() ?? "";
+  if (rawSlot && rawSlot !== "client" && rawSlot !== "host") {
+    return jsonResponse({ ok: false, error: "Invalid upload slot. Expected 'client' or 'host'." }, 400);
+  }
+  const explicitSlot: "client" | "host" | null =
+    rawSlot === "client" || rawSlot === "host" ? rawSlot : null;
 
   const token = request.headers.get("X-Write-Token")?.trim() ?? "";
   if (!token || token.length < 16) {
@@ -186,12 +216,18 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Upload rate limit exceeded." }, 429);
   }
 
-  // Authenticate session existence, pending status, and write token BEFORE buffering body
+  // Authenticate session existence, slot availability, and write token BEFORE buffering body
   const existing = await env.DB.prepare(
-    `SELECT id, write_token_hash, status, expires_at FROM sessions WHERE id = ?`,
+    `SELECT id, write_token_hash, status, host_status, expires_at FROM sessions WHERE id = ?`,
   )
     .bind(sessionId)
-    .first<{ id: string; write_token_hash: string; status: "pending" | "ready"; expires_at: number }>();
+    .first<{
+      id: string;
+      write_token_hash: string;
+      status: "pending" | "ready";
+      host_status?: SessionSlotStatus | null;
+      expires_at: number;
+    }>();
 
   if (!existing || existing.expires_at <= nowSec) {
     return jsonResponse({ ok: false, error: "Session not found or expired." }, 404);
@@ -202,7 +238,14 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Invalid write token." }, 403);
   }
 
-  if (existing.status !== "pending") {
+  const existingHostStatus: SessionSlotStatus = existing.host_status ?? "pending";
+  if (explicitSlot === "client" && existing.status !== "pending") {
+    return jsonResponse({ ok: false, error: "Local endpoint slot already uploaded." }, 409);
+  }
+  if (explicitSlot === "host" && existingHostStatus !== "pending") {
+    return jsonResponse({ ok: false, error: "Cloud PC / VDA host slot already uploaded." }, 409);
+  }
+  if (!explicitSlot && existing.status !== "pending" && existingHostStatus !== "pending") {
     return jsonResponse({ ok: false, error: "Session already uploaded." }, 409);
   }
 
@@ -227,6 +270,23 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Payload must be a JSON object." }, 400);
   }
 
+  const targetSlot = explicitSlot ?? inferUploadSlot(parsed as Record<string, unknown>);
+
+  if (targetSlot === "host") {
+    const updateRes = await env.DB.prepare(
+      `UPDATE sessions SET host_status = 'ready', host_payload_json = ?
+       WHERE id = ? AND host_status = 'pending' AND expires_at > ?`,
+    )
+      .bind(rawText, sessionId, nowSec)
+      .run();
+
+    if ((updateRes.meta?.changes ?? 0) === 0) {
+      return jsonResponse({ ok: false, error: "Cloud PC / VDA host slot already uploaded or expired." }, 409);
+    }
+
+    return jsonResponse({ ok: true, status: "ready", slot: "host" }, 200);
+  }
+
   const updateRes = await env.DB.prepare(
     `UPDATE sessions SET status = 'ready', payload_json = ?
      WHERE id = ? AND status = 'pending' AND expires_at > ?`,
@@ -238,7 +298,7 @@ export async function handleUploadSession(
     return jsonResponse({ ok: false, error: "Session already uploaded or expired." }, 409);
   }
 
-  return jsonResponse({ ok: true, status: "ready" }, 200);
+  return jsonResponse({ ok: true, status: "ready", slot: "client" }, 200);
 }
 
 export async function handleGetSession(
@@ -252,13 +312,17 @@ export async function handleGetSession(
 
   const nowSec = Math.floor(Date.now() / 1000);
   const row = await env.DB.prepare(
-    `SELECT id, status, payload_json, expires_at FROM sessions WHERE id = ?`,
+    `SELECT id, status, client_consumed, payload_json, host_status, host_payload_json, expires_at
+     FROM sessions WHERE id = ?`,
   )
     .bind(sessionId)
     .first<{
       id: string;
       status: "pending" | "ready";
+      client_consumed?: number | null;
       payload_json: string | null;
+      host_status?: SessionSlotStatus | null;
+      host_payload_json?: string | null;
       expires_at: number;
     }>();
 
@@ -269,22 +333,55 @@ export async function handleGetSession(
   const url = new URL(request.url);
   const consume = url.searchParams.get("consume") === "1";
 
+  const clientStatus: SessionSlotStatus = row.client_consumed ? "consumed" : row.status;
+  const hostStatus: SessionSlotStatus = row.host_status ?? "pending";
+
   let payload: unknown;
-  if (row.status === "ready" && row.payload_json) {
+  if (clientStatus === "ready" && row.payload_json) {
     try {
       payload = JSON.parse(row.payload_json);
     } catch {
       payload = null;
     }
-    if (consume) {
+  }
+
+  let hostPayload: unknown;
+  if (hostStatus === "ready" && row.host_payload_json) {
+    try {
+      hostPayload = JSON.parse(row.host_payload_json);
+    } catch {
+      hostPayload = null;
+    }
+  }
+
+  if (consume && (clientStatus === "ready" || hostStatus === "ready")) {
+    const nextClientConsumed = clientStatus === "consumed" || clientStatus === "ready" ? 1 : 0;
+    const nextHostStatus: SessionSlotStatus =
+      hostStatus === "consumed" || hostStatus === "ready" ? "consumed" : hostStatus;
+
+    if (nextClientConsumed === 1 && nextHostStatus === "consumed") {
       await env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(sessionId).run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE sessions
+         SET client_consumed = ?,
+             payload_json = CASE WHEN ? = 1 THEN NULL ELSE payload_json END,
+             host_status = ?,
+             host_payload_json = CASE WHEN ? = 'consumed' THEN NULL ELSE host_payload_json END
+         WHERE id = ?`,
+      )
+        .bind(nextClientConsumed, nextClientConsumed, nextHostStatus, nextHostStatus, sessionId)
+        .run();
     }
   }
 
   const body: SessionGetResponse = {
-    status: row.status,
+    status: clientStatus === "ready" || hostStatus === "ready" ? "ready" : "pending",
+    clientStatus,
+    hostStatus,
     expiresAt: new Date(row.expires_at * 1000).toISOString(),
     ...(payload !== undefined ? { payload } : {}),
+    ...(hostPayload !== undefined ? { hostPayload } : {}),
   };
 
   return jsonResponse(body, 200);

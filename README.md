@@ -12,14 +12,13 @@ Live tool: [https://w365check.tylermiranda.com](https://w365check.tylermiranda.c
   - WebRTC STUN / NAT topology and UDP path hints
   - Reachability and latency to Microsoft Windows 365 / Azure Virtual Desktop and Citrix Cloud Gateway Service endpoints
   - Optional custom Citrix Workspace URL and/or NetScaler Gateway FQDN checks (executed directly from the user's browser)
-- **Optional Deep Local Companion Scripts (`w365check.ps1` / `w365check.sh`)**:
-  - Static, inspectable, SHA-256-verifiable scripts for checks browsers cannot perform
-  - Raw UDP `3478` STUN (RDP Shortpath) and raw UDP `443` DTLS 1.2 (Citrix EDT) reachability
-  - TLS certificate issuer inspection (detects SSL decryption / MITM proxies on W365 & Citrix endpoints)
-  - Local proxy / PAC / VPN split-tunnel hints and optional `-HostMode` for Citrix VDA checks
-  - Optional ephemeral 15-minute session upload to auto-merge deep results into the open browser tab
+- **Optional Deep Local & Cloud PC / VDA Companion Scripts (`w365check.ps1` / `w365check.sh`)**:
+  - Static, inspectable, SHA-256-verifiable scripts with copy-ready one-liners and optional download/manual-run commands
+  - **Local Endpoint Mode**: Raw UDP `3478` STUN (RDP Shortpath), raw UDP `443` DTLS 1.2 (Citrix EDT), TLS certificate issuer inspection (detects SSL decryption / MITM proxies), Path MTU, local gateway RTT, VPN/SWG/proxy hints, and installed Windows App / Citrix Workspace / VDI plugin checks
+  - **Cloud PC / Citrix VDA Host Mode (`w365check.ps1 -HostMode`)**: Strictly host-only and profile-/plugin-gated—runs only checks for the selected profile (`All`, `W365`, or `Citrix`) and plugins inside your Cloud PC or Citrix VDA (outbound TLS/SSL-inspection checks, UDP 3478 Shortpath, Citrix EDT UDP 443, Path MTU, VDA version / Rendezvous v2 / HDX Direct config, RDP Shortpath policy, and host-side Zoom / Teams SlimCore / Webex / RemoteDX + Citrix Virtual Channel Allow List)
+  - **Same-Token Dual-Slot Live Merge**: Ephemeral 15-minute D1 session token accepts both a local endpoint upload (`?slot=client`) and a Cloud PC / VDA host upload (`?slot=host`) in either order without overwriting local device metrics; each payload is scrubbed immediately on merge and the session deletes once both complete or expire
 - **Reporting & AI Triage**:
-  - Plain-English Pass / Warning / Fail cards + Dual-Lane Connection Topology map
+  - Plain-English Pass / Warning / Fail cards, Dual-Lane Connection Topology map, Deep Local Scan Scorecard, and dedicated **Cloud PC / VDA Host Results** panel + `Host / VDA` table filter
   - One-click **Copy IT Diagnostic Summary** (Markdown / JSON) and `#zresults=` shareable links
   - Privacy-first defaults: companion scripts never read OS usernames or Wi-Fi SSIDs; IP & hostname redaction defaults ON for share links and Workers AI
   - Built-in Workers AI summary, Q&A, and helpdesk ticket generator protected by Invisible Cloudflare Turnstile and an atomic D1 daily neuron budget cap

@@ -130,6 +130,27 @@ export interface LocalClientTelemetry {
   hdxDirectFirewallReady?: boolean | null;
 }
 
+export type HostEnvironmentType = "w365_cloud_pc" | "avd" | "citrix_vda" | "windows_host";
+
+export interface HostClientTelemetry {
+  osName?: string;
+  osBuild?: string;
+  deviceHostname?: string;
+  hostType?: HostEnvironmentType;
+  pathMtu?: number | null;
+  vpnOrSwgDetected?: string[];
+  proxyConfigured?: boolean;
+  proxyPacUrl?: string | null;
+  dnsServers?: string[];
+  vdaVersion?: string | null;
+  vdaServiceStatus?: string | null;
+  rendezvousV2Enabled?: boolean | null;
+  hdxDirectFirewallReady?: boolean | null;
+  rdpShortpathConfigured?: boolean | null;
+  avdAgentStatus?: string | null;
+  plugins?: Partial<Record<PluginCheckId, PluginDetectionInfo>>;
+}
+
 export interface ScanContext {
   profile: ProtocolProfile;
   enabledPlugins?: PluginCheckId[];
@@ -149,6 +170,7 @@ export interface ScanReport {
   speed: SpeedTelemetry | null;
   webrtc: WebRtcNatTelemetry | null;
   localClient: LocalClientTelemetry | null;
+  hostClient?: HostClientTelemetry | null;
   checks: DiagnosticCheck[];
 }
 
@@ -239,6 +261,19 @@ export interface AiScanSnapshot {
     windowsAppVersion?: string | null;
     citrixWorkspaceVersion?: string | null;
     hostMode?: boolean;
+  } | null;
+  hostClient?: {
+    osName?: string | null;
+    hostType?: HostEnvironmentType | null;
+    pathMtu?: number | null;
+    vpnOrSwgDetected?: string[];
+    proxyConfigured?: boolean;
+    vdaVersion?: string | null;
+    vdaServiceStatus?: string | null;
+    rendezvousV2Enabled?: boolean | null;
+    hdxDirectFirewallReady?: boolean | null;
+    rdpShortpathConfigured?: boolean | null;
+    avdAgentStatus?: string | null;
   } | null;
   checks: AiScanCheckSnapshot[];
 }
@@ -424,10 +459,15 @@ export interface SessionCreateResponse {
   expiresAt: string;
 }
 
+export type SessionSlotStatus = "pending" | "ready" | "consumed";
+
 export interface SessionGetResponse {
   status: "pending" | "ready";
+  clientStatus: SessionSlotStatus;
+  hostStatus: SessionSlotStatus;
   expiresAt: string;
   payload?: unknown;
+  hostPayload?: unknown;
 }
 
 export interface HealthResponse {

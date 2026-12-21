@@ -48,6 +48,7 @@ import {
   buildHomeOneLiner,
   normalizePluginSelection,
   renderCompanionCard,
+  type CompanionTab,
   type CompanionUiState,
 } from "./ui/companion-panel";
 import {
@@ -78,7 +79,7 @@ interface AppState {
   report: ScanReport | null;
   baselineReport: ScanReport | null;
   analysis: AnalysisResult | null;
-  tableFilter: "all" | "deep" | "passed" | "warnings" | "w365" | "citrix" | "plugins";
+  tableFilter: "all" | "deep" | "host" | "passed" | "warnings" | "w365" | "citrix" | "plugins";
   expandedCheckId: string | null;
   deepScanJustMerged: boolean;
   turnstileSiteKey: string;
@@ -116,6 +117,10 @@ const state: AppState = {
     session: null,
     polling: false,
     mergedNotice: null,
+    clientMerged: false,
+    hostMerged: false,
+    clientCheckCount: 0,
+    hostCheckCount: 0,
     showSource: false,
     sourceCode: null,
     showOneLiner: false,
@@ -205,7 +210,7 @@ function toUdpState(check: DiagnosticCheck | undefined): UdpProbeState {
 function toTelemetryChecks(checks: DiagnosticCheck[]): TelemetryCheckSample[] {
   return checks
     .filter((c) => c.category !== "citrix_custom" && CHECK_ID_SAFE_RE.test(c.id))
-    .slice(0, 40)
+    .slice(0, 50)
     .map((c) => ({
       id: c.id,
       status: c.status,
@@ -380,6 +385,7 @@ async function runBrowserCheck() {
     speed,
     webrtc: webrtcRes.telemetry,
     localClient: state.report?.localClient ?? null,
+    hostClient: state.report?.hostClient ?? null,
     checks: allChecks,
   };
 
@@ -439,6 +445,10 @@ async function mintCompanionSession(opts?: { silent?: boolean; startPolling?: bo
     state.companion.session = session;
     state.companion.polling = shouldPoll;
     state.companion.mergedNotice = null;
+    state.companion.clientMerged = false;
+    state.companion.hostMerged = false;
+    state.companion.clientCheckCount = 0;
+    state.companion.hostCheckCount = 0;
     render();
     if (state.deepScanPrompt.open) {
       syncDeepScanDialog(false);
@@ -484,44 +494,102 @@ function startSessionPolling(sessionId: string) {
       const res = await fetch(`/api/sessions/${sessionId}?consume=1`, { cache: "no-store" });
       if (res.status === 404) {
         stopSessionPolling();
+        if (!state.companion.clientMerged || !state.companion.hostMerged) {
+          state.companion.session = null;
+          render();
+        }
         return;
       }
       if (!res.ok) return;
       const data = (await res.json()) as SessionGetResponse;
-      if (data.status === "ready" && data.payload) {
-        stopSessionPolling();
-        const incoming = parseImportedScanJson(data.payload);
-        const merged = mergeReports(state.report, incoming);
-        setReport(merged);
-        const passCount = incoming.checks.filter((c) => c.status === "pass").length;
-        state.companion.mergedNotice = `Merged ${incoming.checks.length} deep local checks (${passCount} passed).`;
-        state.companion.session = null;
-        if (state.deepScanPrompt.open) {
-          closeDeepScanDialog();
-        }
-        triggerDeepScanArrival();
-        showToast("Deep local script results merged live!");
+      const hasClientPayload = Boolean(data.payload);
+      const hasHostPayload = Boolean(data.hostPayload);
 
+      if (hasClientPayload || hasHostPayload) {
         const { osFamily, browserFamily } = detectClientFamilies();
-        const w365Udp = incoming.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP");
-        const citrixEdt =
-          incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" && c.status === "pass") ??
-          incoming.checks.find((c) => c.id === "L-CTX-EDT-SC-UDP443" && c.status === "pass") ??
-          incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443");
-        sendTelemetry({
-          eventType: "script_merged",
-          profile: state.profile,
-          verdict: state.analysis?.overallVerdict,
-          scoreBucket: state.analysis ? toScoreBucket(state.analysis.overallScore) : undefined,
-          osFamily,
-          browserFamily,
-          tlsInspected: incoming.checks.some((c) => c.tlsInspection === "inspected"),
-          udpW365State: toUdpState(w365Udp),
-          udpCitrixState: toUdpState(citrixEdt),
-          usedScript: true,
-          usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
-          checks: toTelemetryChecks(incoming.checks),
-        });
+
+        if (hasClientPayload) {
+          const incoming = parseImportedScanJson(data.payload);
+          const merged = mergeReports(state.report, incoming);
+          setReport(merged);
+          const passCount = incoming.checks.filter((c) => c.status === "pass").length;
+          state.companion.clientMerged = true;
+          state.companion.clientCheckCount = incoming.checks.length;
+          state.companion.mergedNotice = `Merged ${incoming.checks.length} local checks (${passCount} passed).`;
+          if (state.deepScanPrompt.open) {
+            closeDeepScanDialog();
+          }
+
+          const w365Udp = incoming.checks.find((c) => c.id === "L-W365-SHORTPATH-UDP");
+          const citrixEdt =
+            incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" && c.status === "pass") ??
+            incoming.checks.find((c) => c.id === "L-CTX-EDT-SC-UDP443" && c.status === "pass") ??
+            incoming.checks.find((c) => c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443");
+          sendTelemetry({
+            eventType: "script_merged",
+            profile: state.profile,
+            verdict: state.analysis?.overallVerdict,
+            scoreBucket: state.analysis ? toScoreBucket(state.analysis.overallScore) : undefined,
+            osFamily,
+            browserFamily,
+            tlsInspected: incoming.checks.some((c) => c.tlsInspection === "inspected"),
+            udpW365State: toUdpState(w365Udp),
+            udpCitrixState: toUdpState(citrixEdt),
+            usedScript: true,
+            usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+            outcome: "client",
+            checks: toTelemetryChecks(incoming.checks),
+          });
+        }
+
+        if (hasHostPayload) {
+          const incomingHost = parseImportedScanJson(data.hostPayload);
+          const merged = mergeReports(state.report, incomingHost);
+          setReport(merged);
+          const passCount = incomingHost.checks.filter((c) => c.status === "pass").length;
+          state.companion.hostMerged = true;
+          state.companion.hostCheckCount = incomingHost.checks.length;
+          state.companion.mergedNotice = state.companion.clientMerged
+            ? `Merged local (${state.companion.clientCheckCount ?? 0}) + Cloud PC / VDA host (${incomingHost.checks.length}) checks.`
+            : `Merged ${incomingHost.checks.length} Cloud PC / VDA host checks (${passCount} passed).`;
+
+          sendTelemetry({
+            eventType: "script_merged",
+            profile: state.profile,
+            verdict: state.analysis?.overallVerdict,
+            scoreBucket: state.analysis ? toScoreBucket(state.analysis.overallScore) : undefined,
+            osFamily,
+            browserFamily,
+            tlsInspected: incomingHost.checks.some((c) => c.tlsInspection === "inspected"),
+            usedScript: true,
+            usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+            outcome: "host",
+            checks: toTelemetryChecks(incomingHost.checks),
+          });
+        }
+
+        const bothComplete =
+          (state.companion.clientMerged || data.clientStatus === "consumed") &&
+          (state.companion.hostMerged || data.hostStatus === "consumed");
+        if (bothComplete) {
+          state.companion.session = null;
+          stopSessionPolling();
+        } else {
+          render();
+        }
+
+        triggerDeepScanArrival();
+        if (hasClientPayload && hasHostPayload) {
+          showToast("Local + Cloud PC / VDA results merged live!");
+        } else if (hasHostPayload) {
+          showToast(
+            state.companion.clientMerged
+              ? "Cloud PC / VDA host results merged live!"
+              : "Cloud PC / VDA host results merged! Same token still works on your local PC.",
+          );
+        } else {
+          showToast("Local script merged! Run Cloud PC / VDA tab with the same token for host checks.");
+        }
       }
     } catch {
       // Retry quietly on transient network hiccup
@@ -544,7 +612,7 @@ function stopSessionPolling() {
 async function loadStaticScriptSource() {
   const requestedOs = state.companion.osTab;
   const path =
-    requestedOs === "windows" ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
+    requestedOs === "macos" ? "/scripts/w365check.sh" : "/scripts/w365check.ps1";
   state.companion.sourceCode = "Loading static script source...";
   render();
   if (state.deepScanPrompt.open) {
@@ -690,6 +758,9 @@ async function runWorkersAi() {
 function filterChecks(checks: DiagnosticCheck[]): DiagnosticCheck[] {
   if (state.tableFilter === "deep") {
     return checks.filter((c) => c.origin !== "browser");
+  }
+  if (state.tableFilter === "host") {
+    return checks.filter((c) => c.hostOnly || c.origin === "host_script");
   }
   if (state.tableFilter === "passed") {
     return checks.filter((c) => c.status === "pass");
@@ -906,6 +977,7 @@ function render() {
   const checks = state.report?.checks ?? [];
   const actions = state.analysis?.priorityActions ?? [];
   const deepCount = checks.filter((c) => c.origin !== "browser").length;
+  const hostCount = checks.filter((c) => c.hostOnly || c.origin === "host_script").length;
   const passedCount = checks.filter((c) => c.status === "pass").length;
   const warningsCount = checks.filter(
     (c) => c.status === "warn" || c.status === "fail" || c.tlsInspection === "inspected",
@@ -1041,6 +1113,11 @@ function render() {
                     ? `<button type="button" class="filter-pill ${state.tableFilter === "deep" ? "active" : ""}" data-filter="deep">Deep Local (${deepCount})</button>`
                     : ""
                 }
+                ${
+                  hostCount > 0
+                    ? `<button type="button" class="filter-pill ${state.tableFilter === "host" ? "active" : ""}" data-filter="host">Host / VDA (${hostCount})</button>`
+                    : ""
+                }
                 <button type="button" class="filter-pill ${state.tableFilter === "passed" ? "active" : ""}" data-filter="passed">Passed (${passedCount})</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "warnings" ? "active" : ""}" data-filter="warnings">Warnings (${warningsCount})</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "w365" ? "active" : ""}" data-filter="w365">Windows 365</button>
@@ -1083,7 +1160,7 @@ function render() {
         <li><strong>Zero sign-in &amp; zero credentials:</strong> This tool never requests Microsoft, Entra ID, or Citrix credentials.</li>
         <li><strong>Direct device probes:</strong> Endpoint checks run from your browser or local companion script, never proxied from our server.</li>
         <li><strong>Strict script privacy:</strong> The static SHA-256 companion scripts never read your OS username or Wi-Fi SSID.</li>
-        <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes and deletes it immediately after your browser merges it.</li>
+        <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes using a dual-slot session token shared between your local device and Cloud PC / VDA host check; each payload is scrubbed immediately upon merge and the session deletes once both complete or expire.</li>
         <li><strong>Workers AI &amp; Turnstile:</strong> Optional AI analysis uses zero-data-retention Cloudflare Workers AI with IP and hostname redaction enabled by default, protected by invisible Cloudflare Turnstile subject to the <a href="${DOC_LINKS.turnstilePrivacy}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Cloudflare Turnstile Privacy Addendum</a>.</li>
         <li><strong>Anonymous aggregate statistics:</strong> To spot failing endpoints, reliability trends, and abuse attempts, the app logs strictly anonymous counts (verdict, OS/browser family, country/PoP, check pass/fail/latency totals, AI guardrail block counts, and sanitized error codes). Raw IP addresses, hostnames, usernames, Wi-Fi SSIDs, and custom FQDNs are never recorded.</li>
         <li><strong>Issue reporting:</strong> Submitting the Report Issue / Suggest Feature form posts directly to this project's public GitHub repository; attaching a redacted diagnostic summary is optional and previewed before submit.</li>
@@ -1156,6 +1233,14 @@ function wireEvents() {
     document.getElementById("deep-scan-scorecard")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
+  document.getElementById("btn-open-host-tab")?.addEventListener("click", () => {
+    state.companion.osTab = "host";
+    state.companion.sourceCode = null;
+    void ensureCompanionSession({ startPolling: true });
+    render();
+    document.getElementById("companion-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+
   document.getElementById("btn-add-browser-probes")?.addEventListener("click", () => {
     if (!state.isRunning) {
       void runBrowserCheck();
@@ -1219,7 +1304,7 @@ function wireEvents() {
   // Companion script rail
   document.querySelectorAll<HTMLButtonElement>("[data-script-os]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.companion.osTab = btn.dataset.scriptOs as "windows" | "macos";
+      state.companion.osTab = btn.dataset.scriptOs as CompanionTab;
       state.companion.sourceCode = null;
       if (state.companion.showSource || state.deepScanPrompt.showSource) {
         void loadStaticScriptSource();
@@ -1259,8 +1344,10 @@ function wireEvents() {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
+    const modalOsTab: "windows" | "macos" =
+      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildHomeOneLiner(
-      state.companion.osTab,
+      modalOsTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1268,7 +1355,12 @@ function wireEvents() {
       state.companion.selectedPlugins,
     );
     await navigator.clipboard.writeText(cmd);
-    const shell = state.companion.osTab === "windows" ? "PowerShell" : "Terminal";
+    const shell =
+      state.companion.osTab === "macos"
+        ? "Terminal"
+        : state.companion.osTab === "host"
+          ? "PowerShell inside your Cloud PC / VDA"
+          : "PowerShell";
     showToast(`Copied one-liner. Paste into ${shell} to run and upload live.`);
   });
 
@@ -1284,8 +1376,10 @@ function wireEvents() {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
+    const modalOsTab: "windows" | "macos" =
+      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildCompanionCommand(
-      state.companion.osTab,
+      modalOsTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1573,8 +1667,10 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
+    const modalOsTab: "windows" | "macos" =
+      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildHomeOneLiner(
-      state.companion.osTab,
+      modalOsTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,
@@ -1601,8 +1697,10 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     state.workspaceFqdn = fqdnCheck.workspaceFqdn;
     state.netscalerFqdn = fqdnCheck.netscalerFqdn;
     await ensureCompanionSession({ startPolling: true });
+    const modalOsTab: "windows" | "macos" =
+      state.companion.osTab === "macos" ? "macos" : "windows";
     const cmd = buildCompanionCommand(
-      state.companion.osTab,
+      modalOsTab,
       state.companion.session,
       state.profile,
       fqdnCheck.workspaceFqdn,

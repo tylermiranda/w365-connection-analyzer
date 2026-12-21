@@ -376,7 +376,13 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
           ? DOC_LINKS.webexVdi
           : hc.id.includes("REMOTEDX")
             ? DOC_LINKS.controlUpRemoteDx
-            : DOC_LINKS.citrixHdxPlusW365;
+            : hc.id.includes("W365-SHORTPATH") || hc.id.includes("W365-HOST")
+              ? DOC_LINKS.w365Shortpath
+              : hc.id.includes("W365-")
+                ? DOC_LINKS.w365Network
+                : hc.id.includes("CTX-EDT") || hc.id.includes("CTX-VDA")
+                  ? DOC_LINKS.citrixRendezvous
+                  : DOC_LINKS.citrixHdxPlusW365;
     priorityActions.push({
       id: `ACT-${hc.id}`,
       severity: hc.status === "fail" ? "fail" : "warn",

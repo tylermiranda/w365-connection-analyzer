@@ -63,12 +63,27 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
     delete raw.wifiSsid;
     delete raw.ssid;
   }
+  if (clone.hostClient) {
+    const raw = clone.hostClient as Record<string, unknown>;
+    delete raw.username;
+    delete raw.osUsername;
+    delete raw.wifiSsid;
+    delete raw.ssid;
+  }
 
   if (!redact) {
     return clone;
   }
 
   const hostToScrub = clone.localClient?.deviceHostname;
+  const hostSideToScrub = clone.hostClient?.deviceHostname;
+  const scrubAll = (text: string): string => {
+    let out = scrubFreeText(text, hostToScrub);
+    if (hostSideToScrub) {
+      out = scrubFreeText(out, hostSideToScrub);
+    }
+    return out;
+  };
 
   if (clone.edge) {
     clone.edge.ip = maskIpString(clone.edge.ip);
@@ -95,7 +110,26 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
     if (clone.localClient.plugins) {
       for (const info of Object.values(clone.localClient.plugins)) {
         if (info?.detail) {
-          info.detail = scrubFreeText(info.detail, hostToScrub);
+          info.detail = scrubAll(info.detail);
+        }
+      }
+    }
+  }
+
+  if (clone.hostClient) {
+    if (clone.hostClient.deviceHostname) {
+      clone.hostClient.deviceHostname = "[REDACTED-HOST]";
+    }
+    if (clone.hostClient.dnsServers) {
+      clone.hostClient.dnsServers = clone.hostClient.dnsServers.map(maskIpString);
+    }
+    if (clone.hostClient.proxyPacUrl) {
+      clone.hostClient.proxyPacUrl = "[REDACTED-PAC-URL]";
+    }
+    if (clone.hostClient.plugins) {
+      for (const info of Object.values(clone.hostClient.plugins)) {
+        if (info?.detail) {
+          info.detail = scrubAll(info.detail);
         }
       }
     }
@@ -103,10 +137,10 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
 
   clone.checks = clone.checks.map((c) => ({
     ...c,
-    summary: scrubFreeText(c.summary, hostToScrub),
-    detail: c.detail ? scrubFreeText(c.detail, hostToScrub) : undefined,
-    remediation: c.remediation ? scrubFreeText(c.remediation, hostToScrub) : undefined,
-    target: scrubFreeText(c.target, hostToScrub),
+    summary: scrubAll(c.summary),
+    detail: c.detail ? scrubAll(c.detail) : undefined,
+    remediation: c.remediation ? scrubAll(c.remediation) : undefined,
+    target: scrubAll(c.target),
   }));
 
   return clone;

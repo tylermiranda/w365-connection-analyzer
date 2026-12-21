@@ -7,6 +7,7 @@ import type {
   CheckCategory,
   CheckOrigin,
   CheckStatus,
+  HostEnvironmentType,
   NatType,
   ProtocolProfile,
   ProtocolVerdict,
@@ -36,7 +37,7 @@ export const INPUT_NEURONS_PER_M = 4119;
 export const OUTPUT_NEURONS_PER_M = 34868;
 export const MAX_OUTPUT_TOKENS = 450;
 export const MAX_QUESTION_CHARS = 220;
-const MAX_CHECKS_IN_SNAPSHOT = 35;
+const MAX_CHECKS_IN_SNAPSHOT = 50;
 const MAX_ANALYZE_BODY_BYTES = 24_576;
 const CACHE_TTL_SECONDS = 900;
 
@@ -72,6 +73,12 @@ const ALLOWED_NAT = new Set<NatType>([
   "host_only",
   "blocked",
   "unknown",
+]);
+const ALLOWED_HOST_TYPES = new Set<HostEnvironmentType>([
+  "w365_cloud_pc",
+  "avd",
+  "citrix_vda",
+  "windows_host",
 ]);
 
 const CHECK_ID_PATTERN = /^[BLC]-[A-Z0-9-]{2,32}$/;
@@ -303,6 +310,40 @@ export function validateAndRenderSnapshot(
     };
   }
 
+  let hostClient: AiScanSnapshot["hostClient"] = null;
+  if (obj.hostClient && typeof obj.hostClient === "object" && !Array.isArray(obj.hostClient)) {
+    const hc = obj.hostClient as Record<string, unknown>;
+    const osName = sanitizeShortText(hc.osName, 48);
+    const vdaVer = sanitizeShortText(hc.vdaVersion, 32);
+    const vdaSvc = sanitizeShortText(hc.vdaServiceStatus, 24);
+    const avdSvc = sanitizeShortText(hc.avdAgentStatus, 24);
+    const vpns = Array.isArray(hc.vpnOrSwgDetected)
+      ? hc.vpnOrSwgDetected
+          .map((v) => sanitizeShortText(v, 32))
+          .filter((v) => v && !containsInjection(v))
+          .slice(0, 5)
+      : [];
+    const hostType: HostEnvironmentType | null =
+      typeof hc.hostType === "string" && ALLOWED_HOST_TYPES.has(hc.hostType as HostEnvironmentType)
+        ? (hc.hostType as HostEnvironmentType)
+        : null;
+    hostClient = {
+      osName: osName && !containsInjection(osName) ? osName : null,
+      hostType,
+      pathMtu: clampFinite(hc.pathMtu, 576, 9000),
+      vpnOrSwgDetected: vpns,
+      proxyConfigured: hc.proxyConfigured === true,
+      vdaVersion: vdaVer && !containsInjection(vdaVer) ? vdaVer : null,
+      vdaServiceStatus: vdaSvc && !containsInjection(vdaSvc) ? vdaSvc : null,
+      rendezvousV2Enabled: typeof hc.rendezvousV2Enabled === "boolean" ? hc.rendezvousV2Enabled : null,
+      hdxDirectFirewallReady:
+        typeof hc.hdxDirectFirewallReady === "boolean" ? hc.hdxDirectFirewallReady : null,
+      rdpShortpathConfigured:
+        typeof hc.rdpShortpathConfigured === "boolean" ? hc.rdpShortpathConfigured : null,
+      avdAgentStatus: avdSvc && !containsInjection(avdSvc) ? avdSvc : null,
+    };
+  }
+
   const snapshot: AiScanSnapshot = {
     profile,
     overallScore,
@@ -319,6 +360,7 @@ export function validateAndRenderSnapshot(
     speed,
     natType,
     localClient,
+    ...(hostClient ? { hostClient } : {}),
     checks,
   };
 
@@ -351,6 +393,12 @@ export function validateAndRenderSnapshot(
     const lc = snapshot.localClient;
     lines.push(
       `Local Client: os=${lc.osName ?? "unknown"} gwRtt=${lc.gatewayRttMs ?? "?"}ms mtu=${lc.pathMtu ?? "?"} proxy=${lc.proxyConfigured ? "yes" : "no"} vpnSwg=${lc.vpnOrSwgDetected?.join("/") || "none"} winApp=${lc.windowsAppVersion ?? "n/a"} cwa=${lc.citrixWorkspaceVersion ?? "n/a"}`,
+    );
+  }
+  if (snapshot.hostClient) {
+    const hc = snapshot.hostClient;
+    lines.push(
+      `Host (Cloud PC / VDA): type=${hc.hostType ?? "windows_host"} os=${hc.osName ?? "unknown"} mtu=${hc.pathMtu ?? "?"} proxy=${hc.proxyConfigured ? "yes" : "no"} vpnSwg=${hc.vpnOrSwgDetected?.join("/") || "none"} vda=${hc.vdaVersion ?? "n/a"} rdv2=${hc.rendezvousV2Enabled === null || hc.rendezvousV2Enabled === undefined ? "n/a" : hc.rendezvousV2Enabled ? "on" : "off"} hdxDirectFw=${hc.hdxDirectFirewallReady === null || hc.hdxDirectFirewallReady === undefined ? "n/a" : hc.hdxDirectFirewallReady ? "ready" : "missing"} rdpShortpath=${hc.rdpShortpathConfigured === null || hc.rdpShortpathConfigured === undefined ? "n/a" : hc.rdpShortpathConfigured ? "on" : "off"}`,
     );
   }
   lines.push("Checks:");
