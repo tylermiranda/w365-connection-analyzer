@@ -134,27 +134,41 @@ def invoke_stun(sock, host, port):
         return {"ok": False, "rttMs": None, "mapped": None, "ip": None, "err": "DNS failed"}
     txid = os.urandom(12)
     req = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + txid
-    t0 = time.monotonic()
+    prev_timeout = sock.gettimeout()
+    sock.settimeout(1.4)
+    data = None
+    ms = None
+    last_err = "timed out"
     try:
-        sock.sendto(req, (ip, port))
-        data, _ = sock.recvfrom(1024)
-        ms = round((time.monotonic() - t0) * 1000, 1)
-        if len(data) < 20 or data[0:2] != b"\x01\x01" or data[8:20] != txid:
-            return {"ok": False, "rttMs": ms, "mapped": None, "ip": ip, "err": "Invalid STUN response"}
-        mapped = None
-        off = 20
-        while off + 4 <= len(data):
-            atype, alen = struct.unpack("!HH", data[off:off+4])
-            if atype == 0x0020 and alen >= 8 and off + 4 + alen <= len(data):
-                fam = data[off + 5]
-                if fam == 0x01:
-                    xport = struct.unpack("!H", data[off+6:off+8])[0] ^ 0x2112
-                    xip = struct.unpack("!I", data[off+8:off+12])[0] ^ 0x2112A442
-                    mapped = f"{socket.inet_ntoa(struct.pack('!I', xip))}:{xport}"
-            off += 4 + alen + ((4 - (alen % 4)) % 4)
-        return {"ok": True, "rttMs": ms, "mapped": mapped, "ip": ip, "err": None}
-    except Exception as exc:
-        return {"ok": False, "rttMs": None, "mapped": None, "ip": ip, "err": str(exc)}
+        for _ in range(2):
+            t0 = time.monotonic()
+            try:
+                sock.sendto(req, (ip, port))
+                data, _ = sock.recvfrom(1024)
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                break
+            except socket.timeout:
+                last_err = "timed out"
+            except Exception as exc:
+                return {"ok": False, "rttMs": None, "mapped": None, "ip": ip, "err": str(exc)}
+    finally:
+        sock.settimeout(prev_timeout)
+    if data is None:
+        return {"ok": False, "rttMs": None, "mapped": None, "ip": ip, "err": last_err}
+    if len(data) < 20 or data[0:2] != b"\x01\x01" or data[8:20] != txid:
+        return {"ok": False, "rttMs": ms, "mapped": None, "ip": ip, "err": "Invalid STUN response"}
+    mapped = None
+    off = 20
+    while off + 4 <= len(data):
+        atype, alen = struct.unpack("!HH", data[off:off+4])
+        if atype == 0x0020 and alen >= 8 and off + 4 + alen <= len(data):
+            fam = data[off + 5]
+            if fam == 0x01:
+                xport = struct.unpack("!H", data[off+6:off+8])[0] ^ 0x2112
+                xip = struct.unpack("!I", data[off+8:off+12])[0] ^ 0x2112A442
+                mapped = f"{socket.inet_ntoa(struct.pack('!I', xip))}:{xport}"
+        off += 4 + alen + ((4 - (alen % 4)) % 4)
+    return {"ok": True, "rttMs": ms, "mapped": mapped, "ip": ip, "err": None}
 
 def probe_dtls_udp443(cid, category, name, host, remediation):
     ip = resolve_ipv4(host)
@@ -163,7 +177,7 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
                   summary="DNS resolution failed for UDP 443 EDT probe.", remediation=remediation, soft=True)
         return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(2.8)
+    sock.settimeout(1.1)
     try:
         rand = os.urandom(32)
         ciphers = struct.pack("!HHH", 4, 0xC02F, 0xC030)
@@ -171,19 +185,34 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
         blen = len(body).to_bytes(3, "big")
         hs = struct.pack("!B3sH3s3s", 1, blen, 0, b"\x00\x00\x00", blen) + body
         rec = struct.pack("!BHH6sH", 22, 0xFEFD, 0, b"\x00\x00\x00\x00\x00\x00", len(hs)) + hs
-        t0 = time.monotonic()
-        sock.sendto(rec, (ip, 443))
-        resp, _ = sock.recvfrom(2048)
-        ms = round((time.monotonic() - t0) * 1000, 1)
-        if len(resp) >= 14 and resp[0] == 22 and resp[1:3] == b"\xfe\xfd":
+
+        # RFC 6347 same-socket DTLS retransmission (up to 3 attempts) to handle transient UDP drops
+        resp = None
+        ms = None
+        for _ in range(3):
+            t0 = time.monotonic()
+            try:
+                sock.sendto(rec, (ip, 443))
+                resp, _ = sock.recvfrom(2048)
+                ms = round((time.monotonic() - t0) * 1000, 1)
+                break
+            except socket.timeout:
+                continue
+
+        if resp is None:
+            add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", None,
+                      summary="UDP 443 DTLS probe timed out after 3 attempts; Citrix sessions may fall back to TCP 443.", remediation=remediation, soft=True)
+            return
+
+        if len(resp) >= 14 and resp[0] == 22 and resp[1] == 0xFE and resp[2] in (0xFD, 0xFF):
             add_check(cid, category, name, f"{host}:443", "UDP 443 (DTLS 1.2)", "pass", ms,
                       tls_inspection="direct", summary=f"Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received ({ms} ms via {ip}).", soft=True)
         else:
             add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", ms,
                       summary="Unexpected UDP 443 reply; Citrix may fall back to TCP 443.", remediation=remediation, soft=True)
-    except Exception:
+    except Exception as exc:
         add_check(cid, category, name, f"{host}:443", "UDP 443", "warn", None,
-                  summary="UDP 443 DTLS probe timed out; Citrix sessions will fall back to TCP 443.", remediation=remediation, soft=True)
+                  summary=f"UDP 443 DTLS probe error: {exc}", remediation=remediation, soft=True)
     finally:
         sock.close()
 

@@ -169,6 +169,53 @@ describe("Deterministic Analysis, Correlation & Host Separation", () => {
     expect(spike.periodicSpikesDetected).toBe(true);
     expect(spike.maxSpikeMs).toBe(145);
   });
+
+  it("keeps Citrix EDT ready when Service Continuity PoP passes even if primary PoP blips", () => {
+    const r = sampleReport();
+    r.checks[2].status = "warn";
+    r.checks[2].latencyMs = null;
+    r.checks.push({
+      id: "L-CTX-EDT-SC-UDP443",
+      origin: "local_script",
+      category: "citrix_gateway",
+      name: "Citrix Service Continuity EDT",
+      target: "global-s.g.nssvc.net:443",
+      protocol: "UDP 443 (DTLS 1.2)",
+      status: "pass",
+      latencyMs: 28,
+      tlsInspection: "direct",
+      summary: "Citrix EDT UDP 443 DTLS 1.2 HelloVerifyRequest received.",
+      softCheck: true,
+    });
+    const analysis = analyzeScanReport(r);
+    expect(analysis.citrixVerdict.status).toBe("ready");
+    expect(analysis.citrixVerdict.transportLabel).toBe("EDT UDP 443 + HDX");
+    expect(analysis.overallScore).toBe(100);
+    expect(analysis.priorityActions.some((a) => a.id === "ACT-CTX-EDT-UDP443")).toBe(false);
+  });
+
+  it("flags Citrix EDT TCP fallback when all tested Citrix EDT PoPs time out", () => {
+    const r = sampleReport();
+    r.checks[2].status = "warn";
+    r.checks[2].latencyMs = null;
+    r.checks.push({
+      id: "L-CTX-EDT-SC-UDP443",
+      origin: "local_script",
+      category: "citrix_gateway",
+      name: "Citrix Service Continuity EDT",
+      target: "global-s.g.nssvc.net:443",
+      protocol: "UDP 443",
+      status: "warn",
+      latencyMs: null,
+      tlsInspection: "not_applicable",
+      summary: "UDP 443 DTLS probe timed out after 3 attempts.",
+      softCheck: true,
+    });
+    const analysis = analyzeScanReport(r);
+    expect(analysis.citrixVerdict.status).toBe("degraded");
+    expect(analysis.citrixVerdict.transportLabel).toBe("TCP 443 Fallback");
+    expect(analysis.priorityActions.some((a) => a.id === "ACT-CTX-EDT-UDP443")).toBe(true);
+  });
 });
 
 describe("Privacy Redaction, Importer, Merge, Diff & #zresults= Codec", () => {

@@ -77,9 +77,21 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     info: clientChecks.filter((c) => c.status === "info").length,
   };
 
+  const ctxEdtChecks = clientChecks.filter(
+    (c) => c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443",
+  );
+  const ctxEdtPassed = ctxEdtChecks.some((c) => c.status === "pass");
+
   let score = 100;
   let softWarnPenalty = 0;
   for (const c of clientChecks) {
+    if (
+      ctxEdtPassed &&
+      (c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443") &&
+      c.status === "warn"
+    ) {
+      continue;
+    }
     if (c.status === "fail") {
       score -= c.softCheck ? 8 : 22;
     } else if (c.status === "warn") {
@@ -139,28 +151,36 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     "Windows 365 Blocked",
   );
 
-  const ctxEdtCheck = citrixChecks.find((c) => c.id === "L-CTX-EDT-UDP443");
+  const ctxEdtTested = ctxEdtChecks.length > 0;
+  const ctxEdtBlocked = ctxEdtTested && !ctxEdtPassed;
   const ctxStunCheck = citrixChecks.find(
     (c) => c.id === "L-CTX-HDX-STUN" || c.id === "B-CTX-HDX-STUN",
   );
-  const citrixTransport =
-    ctxEdtCheck?.status === "pass"
-      ? "EDT UDP 443 + HDX"
-      : ctxEdtCheck?.status === "warn" || ctxEdtCheck?.status === "fail"
-        ? "TCP 443 Fallback"
-        : ctxStunCheck?.status === "pass"
-          ? "TCP 443 + STUN Ready"
-          : "TCP 443 Verified";
-
-  const citrixDegradedTransport =
-    ctxEdtCheck && ctxEdtCheck.status !== "pass"
+  const citrixTransport = ctxEdtPassed
+    ? "EDT UDP 443 + HDX"
+    : ctxEdtBlocked
       ? "TCP 443 Fallback"
       : ctxStunCheck?.status === "pass"
         ? "TCP 443 + STUN Ready"
         : "TCP 443 Verified";
 
+  const citrixDegradedTransport = ctxEdtBlocked
+    ? "TCP 443 Fallback"
+    : ctxEdtPassed
+      ? "EDT UDP 443 + HDX"
+      : ctxStunCheck?.status === "pass"
+        ? "TCP 443 + STUN Ready"
+        : "TCP 443 Verified";
+
+  const citrixVerdictChecks = ctxEdtPassed
+    ? citrixChecks.filter(
+        (c) =>
+          !((c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443") && c.status === "warn"),
+      )
+    : citrixChecks;
+
   const citrixVerdict = summarizeProtocol(
-    citrixChecks,
+    citrixVerdictChecks,
     profile === "all" || profile === "citrix",
     "Citrix Rendezvous & HDX Ready",
     citrixTransport,
@@ -230,7 +250,7 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     });
   }
 
-  if (ctxEdtCheck && ctxEdtCheck.status !== "pass") {
+  if (ctxEdtBlocked) {
     priorityActions.push({
       id: "ACT-CTX-EDT-UDP443",
       severity: "warn",
@@ -240,7 +260,7 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
       itRemediation:
         "Permit outbound UDP 443 (DTLS 1.2) to *.g.nssvc.net (global.g.nssvc.net, global-s.g.nssvc.net) and any custom NetScaler Gateway VIP, and disable UDP inspection/throttling.",
       docUrl: DOC_LINKS.citrixRendezvous,
-      relatedCheckIds: [ctxEdtCheck.id],
+      relatedCheckIds: ctxEdtChecks.map((c) => c.id),
     });
   }
 

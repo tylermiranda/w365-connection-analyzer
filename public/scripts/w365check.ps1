@@ -153,10 +153,9 @@ function Invoke-StunBinding {
     [string]$HostName,
     [int]$Port
   )
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
   try {
-    $ips = [System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }
-    if (-not $ips) { return @{ ok = $false; rttMs = $null; mapped = $null; err = "DNS failed" } }
+    $ips = @([System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })
+    if ($ips.Count -eq 0) { return @{ ok = $false; rttMs = $null; mapped = $null; err = "DNS failed" } }
     $ip = $ips[0]
 
     $txId = New-Object byte[] 12
@@ -167,11 +166,33 @@ function Invoke-StunBinding {
     [Array]::Copy($txId, 0, $req, 8, 12)
 
     $ep = New-Object System.Net.IPEndPoint($ip, $Port)
-    [void]$Udp.Send($req, $req.Length, $ep)
     $remoteEp = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-    $resp = $Udp.Receive([ref]$remoteEp)
-    $sw.Stop()
-    $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+    $resp = $null
+    $ms = $null
+    $lastErr = "Timed out"
+    $prevTimeout = $Udp.Client.ReceiveTimeout
+    $Udp.Client.ReceiveTimeout = 1400
+    try {
+      for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+          [void]$Udp.Send($req, $req.Length, $ep)
+          $resp = $Udp.Receive([ref]$remoteEp)
+          $sw.Stop()
+          $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+          break
+        } catch [System.Net.Sockets.SocketException] {
+          $sw.Stop()
+          $lastErr = $_.Exception.Message
+        }
+      }
+    } finally {
+      $Udp.Client.ReceiveTimeout = $prevTimeout
+    }
+
+    if ($null -eq $resp) {
+      return @{ ok = $false; rttMs = $null; mapped = $null; err = $lastErr }
+    }
 
     if ($resp.Length -lt 20 -or $resp[0] -ne 0x01 -or $resp[1] -ne 0x01) {
       return @{ ok = $false; rttMs = $ms; mapped = $null; err = "Unexpected STUN header" }
@@ -199,7 +220,6 @@ function Invoke-StunBinding {
     }
     return @{ ok = $true; rttMs = $ms; mapped = $mapped; ip = $ip.IPAddressToString }
   } catch {
-    $sw.Stop()
     return @{ ok = $false; rttMs = $null; mapped = $null; err = $_.Exception.Message }
   }
 }
@@ -212,56 +232,89 @@ function Test-CitrixDtlsUdp443 {
     [string]$HostName,
     [string]$Remediation
   )
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $udp = New-Object System.Net.Sockets.UdpClient
-  $udp.Client.ReceiveTimeout = 2800
+  $udp.Client.ReceiveTimeout = 1100
   try {
-    $ips = [System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork }
-    if (-not $ips) {
+    $ips = @([System.Net.Dns]::GetHostAddresses($HostName) | Where-Object { $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork })
+    if ($ips.Count -eq 0) {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
         -Status "warn" -LatencyMs $null -Summary "DNS resolution failed for UDP 443 EDT probe." -Remediation $Remediation -SoftCheck $true
       return
     }
     $ip = $ips[0]
 
-    # Minimal DTLS 1.2 ClientHello packet (expecting DTLS 1.2 HelloVerifyRequest ctype=22 ver=0xFEFD hstype=3)
+    # Minimal DTLS 1.2 ClientHello packet (expecting DTLS HelloVerifyRequest ctype=22 ver=0xFEFD/0xFEFF)
     $rand = New-Object byte[] 32
     [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rand)
     $body = New-Object System.Collections.Generic.List[byte]
-    $body.AddRange([byte[]](0xFE, 0xFD))
+    $body.AddRange([byte[]]@(0xFE, 0xFD))
     $body.AddRange($rand)
     $body.Add(0x00) # session_id len
     $body.Add(0x00) # cookie len
-    $body.AddRange([byte[]](0x00, 0x04, 0xC0, 0x2F, 0xC0, 0x30)) # cipher suites
-    $body.AddRange([byte[]](0x01, 0x00)) # compression methods
+    $body.AddRange([byte[]]@(0x00, 0x04, 0xC0, 0x2F, 0xC0, 0x30)) # cipher suites
+    $body.AddRange([byte[]]@(0x01, 0x00)) # compression methods
 
     $bodyLen = $body.Count
+    $bLenHi  = [byte](($bodyLen -shr 16) -band 0xFF)
+    $bLenMid = [byte](($bodyLen -shr 8) -band 0xFF)
+    $bLenLo  = [byte]($bodyLen -band 0xFF)
+
     $hs = New-Object System.Collections.Generic.List[byte]
     $hs.Add(0x01) # ClientHello
-    $hs.AddRange([byte[]](($bodyLen -shr 16) -band 0xFF, ($bodyLen -shr 8) -band 0xFF, $bodyLen -band 0xFF))
-    $hs.AddRange([byte[]](0x00, 0x00)) # message_seq
-    $hs.AddRange([byte[]](0x00, 0x00, 0x00)) # fragment_offset
-    $hs.AddRange([byte[]](($bodyLen -shr 16) -band 0xFF, ($bodyLen -shr 8) -band 0xFF, $bodyLen -band 0xFF))
+    $hs.AddRange([byte[]]@($bLenHi, $bLenMid, $bLenLo))
+    $hs.AddRange([byte[]]@(0x00, 0x00)) # message_seq
+    $hs.AddRange([byte[]]@(0x00, 0x00, 0x00)) # fragment_offset
+    $hs.AddRange([byte[]]@($bLenHi, $bLenMid, $bLenLo))
     $hs.AddRange($body)
 
     $hsLen = $hs.Count
+    $hsLenHi = [byte](($hsLen -shr 8) -band 0xFF)
+    $hsLenLo = [byte]($hsLen -band 0xFF)
+
     $rec = New-Object System.Collections.Generic.List[byte]
     $rec.Add(0x16) # Handshake
-    $rec.AddRange([byte[]](0xFE, 0xFD)) # DTLS 1.2
-    $rec.AddRange([byte[]](0x00, 0x00)) # epoch
-    $rec.AddRange([byte[]](0x00, 0x00, 0x00, 0x00, 0x00, 0x00)) # seq
-    $rec.AddRange([byte[]](($hsLen -shr 8) -band 0xFF, $hsLen -band 0xFF))
+    $rec.AddRange([byte[]]@(0xFE, 0xFD)) # DTLS 1.2
+    $rec.AddRange([byte[]]@(0x00, 0x00)) # epoch
+    $rec.AddRange([byte[]]@(0x00, 0x00, 0x00, 0x00, 0x00, 0x00)) # seq
+    $rec.AddRange([byte[]]@($hsLenHi, $hsLenLo))
     $rec.AddRange($hs)
 
     $pkt = $rec.ToArray()
     $ep = New-Object System.Net.IPEndPoint($ip, 443)
-    [void]$udp.Send($pkt, $pkt.Length, $ep)
     $remoteEp = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-    $resp = $udp.Receive([ref]$remoteEp)
-    $sw.Stop()
-    $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
 
-    $validDtls = ($resp.Length -ge 14 -and $resp[0] -eq 0x16 -and $resp[1] -eq 0xFE -and $resp[2] -eq 0xFD)
+    # RFC 6347 same-socket DTLS retransmission (up to 3 attempts) to handle transient UDP drops
+    $resp = $null
+    $ms = $null
+    $timedOut = $false
+    $lastErr = $null
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      try {
+        [void]$udp.Send($pkt, $pkt.Length, $ep)
+        $resp = $udp.Receive([ref]$remoteEp)
+        $sw.Stop()
+        $ms = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+        break
+      } catch [System.Net.Sockets.SocketException] {
+        $sw.Stop()
+        if ($_.Exception.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut) {
+          $timedOut = $true
+        } else {
+          $lastErr = $_.Exception.Message
+          break
+        }
+      }
+    }
+
+    if ($null -eq $resp) {
+      $reason = if ($lastErr) { "UDP 443 DTLS probe failed ($lastErr)." } elseif ($timedOut) { "UDP 443 DTLS probe timed out after 3 attempts; Citrix sessions may fall back to TCP 443." } else { "UDP 443 DTLS probe did not receive a reply." }
+      Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
+        -Status "warn" -LatencyMs $null -Summary $reason -Remediation $Remediation -SoftCheck $true
+      return
+    }
+
+    $validDtls = ($resp.Length -ge 14 -and $resp[0] -eq 0x16 -and $resp[1] -eq 0xFE -and ($resp[2] -eq 0xFD -or $resp[2] -eq 0xFF))
     if ($validDtls) {
       Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443 (DTLS 1.2)" `
         -Status "pass" -LatencyMs $ms -TlsInspection "direct" `
@@ -272,9 +325,8 @@ function Test-CitrixDtlsUdp443 {
         -Remediation $Remediation -SoftCheck $true
     }
   } catch {
-    $sw.Stop()
     Add-Check -Id $Id -Category $Category -Name $Name -Target "$HostName`:443" -Protocol "UDP 443" `
-      -Status "warn" -LatencyMs $null -Summary "UDP 443 DTLS probe timed out; Citrix sessions will fall back to TCP 443." `
+      -Status "warn" -LatencyMs $null -Summary ("UDP 443 DTLS probe error: " + $_.Exception.Message) `
       -Remediation $Remediation -SoftCheck $true
   } finally {
     $udp.Close()

@@ -43,9 +43,17 @@ export function renderVerdictAndSchematic(
   const w365Check = report?.checks.find(
     (c) => c.id === "L-W365-SHORTPATH-UDP" || c.id === "B-W365-GATEWAY" || c.id === "B-W365-RDWEB",
   );
-  const ctxCheck = report?.checks.find(
-    (c) => c.id === "L-CTX-EDT-UDP443" || c.id === "B-CTX-POP-GLOBAL" || c.id === "B-CTX-HDX-STUN",
-  );
+  const ctxCheck =
+    report?.checks.find(
+      (c) => (c.id === "L-CTX-EDT-UDP443" || c.id === "L-CTX-EDT-SC-UDP443") && c.status === "pass",
+    ) ??
+    report?.checks.find(
+      (c) =>
+        c.id === "L-CTX-EDT-UDP443" ||
+        c.id === "L-CTX-EDT-SC-UDP443" ||
+        c.id === "B-CTX-POP-GLOBAL" ||
+        c.id === "B-CTX-HDX-STUN",
+    );
 
   const localGwMs = report?.localClient?.gatewayRttMs;
   const vpnLabel =
