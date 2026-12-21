@@ -263,6 +263,17 @@ export function renderVerdictAndSchematic(
   const w365MsLabel = w365Lat !== null ? `${w365Lat} ms` : isRunning ? "..." : "Standby";
   const ctxMsLabel = ctxLat !== null ? `${ctxLat} ms` : isRunning ? "..." : "Standby";
 
+  const w365PopBadge =
+    report?.popRouting?.azureAfdEdge?.code || report?.popRouting?.azureW365Gateway?.code
+      ? `PoP ${[report.popRouting.azureAfdEdge?.code, report.popRouting.azureW365Gateway?.code]
+          .filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx)
+          .join(" → ")}`
+      : null;
+
+  const ctxPopBadge = report?.popRouting?.citrixPrimaryPop
+    ? `PoP ${report.popRouting.citrixPrimaryPop.city ?? report.popRouting.citrixPrimaryPop.code}`
+    : null;
+
   const w365TlsNote = report?.checks.some((c) => c.category === "w365_native" && c.tlsInspection === "inspected")
     ? "TLS Inspected"
     : report?.checks.some((c) => c.category === "w365_native" && c.tlsInspection === "direct")
@@ -370,7 +381,7 @@ export function renderVerdictAndSchematic(
                 <span class="status-dot ${w365Status === "not_tested" ? "" : w365Status}" style="margin-top:4px;"></span>
                 <div>
                   <div class="lane-name">Windows 365 Direct Stream</div>
-                  <div class="lane-meta">TCP 443 / UDP 3478 Shortpath · ${escapeHtml(w365TlsNote)}</div>
+                  <div class="lane-meta">${w365PopBadge ? `${escapeHtml(w365PopBadge)} · ` : ""}TCP 443 / UDP 3478 Shortpath · ${escapeHtml(w365TlsNote)}</div>
                 </div>
               </div>
               <span class="lane-badge ${w365Status === "not_tested" ? "idle" : w365Status}">${escapeHtml(w365MsLabel)}</span>
@@ -381,7 +392,7 @@ export function renderVerdictAndSchematic(
                 <span class="status-dot ${ctxStatus === "not_tested" ? "" : ctxStatus}" style="margin-top:4px;"></span>
                 <div>
                   <div class="lane-name">Citrix Gateway Rendezvous &amp; HDX</div>
-                  <div class="lane-meta">TCP+UDP 443 EDT / STUN · ${escapeHtml(ctxTlsNote)}</div>
+                  <div class="lane-meta">${ctxPopBadge ? `${escapeHtml(ctxPopBadge)} · ` : ""}TCP+UDP 443 EDT / STUN · ${escapeHtml(ctxTlsNote)}</div>
                 </div>
               </div>
               <span class="lane-badge ${ctxStatus === "not_tested" ? "idle" : ctxStatus}">${escapeHtml(ctxMsLabel)}</span>

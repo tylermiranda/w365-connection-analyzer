@@ -1,5 +1,12 @@
 import { handleAnalyze } from "./ai";
-import { handleEdge, handleHealth, handleSpeed, jsonResponse, type WorkerEnv } from "./edge";
+import {
+  handleEdge,
+  handleHealth,
+  handlePopHint,
+  handleSpeed,
+  jsonResponse,
+  type WorkerEnv,
+} from "./edge";
 import { handleFeedback } from "./feedback";
 import {
   handleCreateSession,
@@ -20,6 +27,10 @@ export default {
 
     if (pathname === "/api/edge" && request.method === "GET") {
       return handleEdge(request);
+    }
+
+    if (pathname === "/api/pop-hint" && request.method === "GET") {
+      return handlePopHint(request);
     }
 
     if (pathname === "/api/speed" && request.method === "GET") {

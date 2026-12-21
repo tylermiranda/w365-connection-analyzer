@@ -592,6 +592,177 @@ $winAppVer = $null; $cwaVer = $null; $teamsOptReady = $null
 $natType = "unknown"
 $stunResults = New-Object System.Collections.ArrayList
 $hostClientPayload = $null
+$hostRegion = $null
+$popRoutingPayload = $null
+
+function Get-DnsCnameAndIp {
+  param([string]$HostName)
+  $cnames = New-Object System.Collections.Generic.List[string]
+  $resolvedIp = $null
+  try {
+    $recs = Resolve-DnsName -Name $HostName -Type A -ErrorAction Stop
+    foreach ($r in $recs) {
+      if ($r.QueryType -eq "CNAME" -and $r.NameHost) {
+        [void]$cnames.Add(([string]$r.NameHost).TrimEnd("."))
+      } elseif ($r.QueryType -eq "A" -and $r.IPAddress -and -not $resolvedIp) {
+        $resolvedIp = [string]$r.IPAddress
+      }
+    }
+  } catch {}
+  return @{ cnames = @($cnames); ip = $resolvedIp }
+}
+
+function Get-AzureHealthPopHeaders {
+  param([string]$Url)
+  $edgeRef = $null; $wvdRegion = $null; $setCookie = $null
+  try {
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Method = "HEAD"
+    $req.Timeout = 3000
+    $req.ReadWriteTimeout = 3000
+    $req.AllowAutoRedirect = $false
+    $resp = $req.GetResponse()
+    try {
+      $edgeRef = $resp.Headers["x-msedge-ref"]
+      $wvdRegion = $resp.Headers["x-ms-wvd-service-region"]
+      $setCookie = $resp.Headers["Set-Cookie"]
+    } finally {
+      $resp.Close()
+    }
+  } catch [System.Net.WebException] {
+    if ($_.Exception.Response) {
+      try {
+        $edgeRef = $_.Exception.Response.Headers["x-msedge-ref"]
+        $wvdRegion = $_.Exception.Response.Headers["x-ms-wvd-service-region"]
+        $setCookie = $_.Exception.Response.Headers["Set-Cookie"]
+      } catch {}
+    }
+  } catch {}
+  $afdIata = $null
+  if ($edgeRef -and ($edgeRef -match "Ref\s+B:\s*([A-Z]{3})")) { $afdIata = $Matches[1].ToUpperInvariant() }
+  if (-not $wvdRegion -and $setCookie -and ($setCookie -match "rdgateway-[^-]+-([A-Z0-9]{2,8})-r\d+\.wvd\.microsoft\.com")) {
+    $wvdRegion = $Matches[1].ToUpperInvariant()
+  }
+  return @{ afdIata = $afdIata; wvdRegion = $wvdRegion }
+}
+
+function Get-AzureImdsLocation {
+  try {
+    $req = [System.Net.HttpWebRequest]::Create("http://169.254.169.254/metadata/instance/compute/location?api-version=2021-02-01&format=text")
+    $req.Method = "GET"
+    $req.Headers.Add("Metadata", "true")
+    $req.Timeout = 900
+    $req.ReadWriteTimeout = 900
+    $resp = $req.GetResponse()
+    try {
+      $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+      $loc = $reader.ReadToEnd().Trim()
+      $reader.Close()
+      if ($loc -match "^[a-z0-9]{3,32}$") { return $loc }
+    } finally {
+      $resp.Close()
+    }
+  } catch {}
+  return $null
+}
+
+function Build-DevicePopRouting {
+  param([string]$ActiveProfile, [bool]$IsHost, [string]$DetectedHostRegion)
+  $azureAfd = $null; $azureW365 = $null; $ctxPrimary = $null; $ctxSc = $null; $hostPop = $null
+  if (-not $IsHost) {
+    if ($ActiveProfile -eq "All" -or $ActiveProfile -eq "W365") {
+      $afd = Get-AzureHealthPopHeaders -Url "https://afdfp-rdgateway-r1.wvd.microsoft.com/api/health"
+      $rdw = Get-AzureHealthPopHeaders -Url "https://rdweb.wvd.microsoft.com/api/health"
+      $rdwDns = Get-DnsCnameAndIp -HostName "rdweb.wvd.microsoft.com"
+      if ($afd.afdIata) {
+        $azureAfd = [ordered]@{
+          provider   = "azure_afd"
+          code       = $afd.afdIata
+          label      = "Azure Front Door $($afd.afdIata)"
+          region     = $afd.afdIata
+          latitude   = $null
+          longitude  = $null
+          confidence = "device_verified"
+          sourceHost = "afdfp-rdgateway-r1.wvd.microsoft.com"
+        }
+      }
+      $gwCode = if ($afd.wvdRegion) { $afd.wvdRegion } elseif ($rdw.wvdRegion) { $rdw.wvdRegion } else { $null }
+      if ($gwCode -or $rdwDns.cnames.Count -gt 0) {
+        $azureW365 = [ordered]@{
+          provider   = "azure_w365"
+          code       = if ($gwCode) { $gwCode } else { "W365" }
+          label      = if ($gwCode) { "Azure $gwCode" } else { "Windows 365 Gateway" }
+          region     = $gwCode
+          latitude   = $null
+          longitude  = $null
+          cnameChain = $rdwDns.cnames
+          resolvedIp = $rdwDns.ip
+          confidence = "device_verified"
+          sourceHost = "afdfp-rdgateway-r1.wvd.microsoft.com"
+        }
+      }
+    }
+    if ($ActiveProfile -eq "All" -or $ActiveProfile -eq "Citrix") {
+      $c1 = Get-DnsCnameAndIp -HostName "global.g.nssvc.net"
+      if ($c1.cnames.Count -gt 0 -or $c1.ip) {
+        $ctxPrimary = [ordered]@{
+          provider   = "citrix_gateway"
+          code       = "citrix-pop"
+          label      = "Citrix Gateway PoP"
+          region     = $null
+          latitude   = $null
+          longitude  = $null
+          cnameChain = $c1.cnames
+          resolvedIp = $c1.ip
+          confidence = "device_verified"
+          sourceHost = "global.g.nssvc.net"
+        }
+      }
+      $c2 = Get-DnsCnameAndIp -HostName "global-s.g.nssvc.net"
+      if ($c2.cnames.Count -gt 0 -or $c2.ip) {
+        $ctxSc = [ordered]@{
+          provider   = "citrix_gateway"
+          code       = "citrix-sc-pop"
+          label      = "Citrix Service Continuity PoP"
+          region     = $null
+          latitude   = $null
+          longitude  = $null
+          cnameChain = $c2.cnames
+          resolvedIp = $c2.ip
+          confidence = "device_verified"
+          sourceHost = "global-s.g.nssvc.net"
+        }
+      }
+    }
+  } else {
+    $resolvedHostReg = $DetectedHostRegion
+    if (-not $resolvedHostReg) {
+      $hostHdr = Get-AzureHealthPopHeaders -Url "https://afdfp-rdgateway-r1.wvd.microsoft.com/api/health"
+      if ($hostHdr.wvdRegion) { $resolvedHostReg = $hostHdr.wvdRegion }
+    }
+    if ($resolvedHostReg) {
+      $hostPop = [ordered]@{
+        provider   = "cloud_pc_host"
+        code       = $resolvedHostReg
+        label      = "Cloud PC / VDA ($resolvedHostReg)"
+        region     = $resolvedHostReg
+        latitude   = $null
+        longitude  = $null
+        confidence = "device_verified"
+        sourceHost = "Cloud PC / VDA Host"
+      }
+    }
+  }
+  return [ordered]@{
+    userLocation        = $null
+    cloudflareEdge      = $null
+    azureAfdEdge        = $azureAfd
+    azureW365Gateway    = $azureW365
+    citrixPrimaryPop    = $ctxPrimary
+    citrixContinuityPop = $ctxSc
+    hostCloudRegion     = $hostPop
+  }
+}
 
 if (-not $HostMode) {
 # 1. Local Environment (NEVER reads username or Wi-Fi SSID)
@@ -997,6 +1168,7 @@ $vdaServiceStatus = $null
 $rendezvousV2Enabled = $null
 $hdxDirectFwReady = $null
 $rdpShortpathConfigured = $null
+$hostRegion = Get-AzureImdsLocation
 
 # Host Path MTU discovery
 if ($null -ne $pathMtu) {
@@ -1258,9 +1430,12 @@ $hostClientPayload = [ordered]@{
   hdxDirectFirewallReady = $hdxDirectFwReady
   rdpShortpathConfigured = $rdpShortpathConfigured
   avdAgentStatus         = $avdAgentStatus
+  hostRegion             = $hostRegion
   plugins                = $PluginTelemetry
 }
 }
+
+$popRoutingPayload = Build-DevicePopRouting -ActiveProfile $Profile -IsHost ([bool]$HostMode) -DetectedHostRegion $hostRegion
 
 $CompletedAt = (Get-Date).ToUniversalTime().ToString("o")
 $sources = if ($HostMode) { @("host_script") } else { @("local_script") }
@@ -1309,6 +1484,7 @@ $report = [ordered]@{
     }
   } else { $null }
   hostClient    = $hostClientPayload
+  popRouting    = $popRoutingPayload
   checks        = $Checks
 }
 

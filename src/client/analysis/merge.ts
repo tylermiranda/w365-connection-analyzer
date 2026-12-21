@@ -12,12 +12,25 @@ import {
   type NatType,
   type PluginCheckId,
   type PluginDetectionInfo,
+  type PopConfidence,
+  type PopLocation,
+  type PopProvider,
+  type PopRoutingTelemetry,
   type ProtocolProfile,
   type ScanReport,
   type SpeedTelemetry,
   type TlsInspectionStatus,
   type WebRtcNatTelemetry,
 } from "../../shared/types";
+import {
+  buildPopFromAzureRegion,
+  buildPopFromIata,
+  hydratePopDistances,
+  parseCitrixCnameChain,
+  parseRdwebCnameRegion,
+  popConfidenceRank,
+} from "../../shared/pops";
+import { attachPopLatencies } from "../probes/pops";
 import { analyzeScanReport } from "./engine";
 import { sanitizeReportForExport, scrubFreeText } from "./redact";
 
@@ -52,6 +65,20 @@ const ALLOWED_HOST_TYPES = new Set<HostEnvironmentType>([
   "citrix_vda",
   "windows_host",
 ]);
+const ALLOWED_POP_PROVIDERS = new Set<PopProvider>([
+  "azure_afd",
+  "azure_w365",
+  "citrix_gateway",
+  "cloudflare",
+  "cloud_pc_host",
+]);
+const ALLOWED_POP_CONFIDENCES = new Set<PopConfidence>([
+  "device_verified",
+  "doh_resolved",
+  "edge_estimated",
+  "inferred",
+]);
+const ALLOWED_CLOUD_VENDORS = new Set(["Azure", "AWS", "Cloudflare", "Custom"]);
 const ALLOWED_DOC_HOSTS = new Set([
   "learn.microsoft.com",
   "docs.citrix.com",
@@ -115,9 +142,192 @@ function normalizeEdge(raw: unknown): EdgeInfo | null {
     city: strOrNull(e.city, 128),
     region: strOrNull(e.region, 128),
     country: strOrNull(e.country, 16),
+    ...(e.latitude !== undefined ? { latitude: finiteOrNull(e.latitude) } : {}),
+    ...(e.longitude !== undefined ? { longitude: finiteOrNull(e.longitude) } : {}),
+    ...(e.continent !== undefined ? { continent: strOrNull(e.continent, 16) } : {}),
+    ...(e.timezone !== undefined ? { timezone: strOrNull(e.timezone, 64) } : {}),
     tlsVersion: strOrNull(e.tlsVersion, 32),
     httpProtocol: strOrNull(e.httpProtocol, 32),
   };
+}
+
+function normalizePopLocation(raw: unknown): PopLocation | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const p = raw as Record<string, unknown>;
+  const provider: PopProvider =
+    typeof p.provider === "string" && ALLOWED_POP_PROVIDERS.has(p.provider as PopProvider)
+      ? (p.provider as PopProvider)
+      : "azure_w365";
+  const confidence: PopConfidence =
+    typeof p.confidence === "string" && ALLOWED_POP_CONFIDENCES.has(p.confidence as PopConfidence)
+      ? (p.confidence as PopConfidence)
+      : "inferred";
+  const cloudVendor =
+    typeof p.cloudVendor === "string" && ALLOWED_CLOUD_VENDORS.has(p.cloudVendor)
+      ? (p.cloudVendor as PopLocation["cloudVendor"])
+      : null;
+
+  const cnameChain = strArray(p.cnameChain, 10, 256);
+  const resolvedIp = strOrNull(p.resolvedIp, 128);
+  const latencyMs = finiteOrNull(p.latencyMs);
+  const sourceHost = strOrNull(p.sourceHost, 128);
+  const rawLat = finiteOrNull(p.latitude);
+  const rawLon = finiteOrNull(p.longitude);
+
+  // Enrich raw script-emitted PoPs that omit coordinates/labels using our shared catalog
+  if (rawLat === null || rawLon === null) {
+    if (provider === "citrix_gateway" && cnameChain && cnameChain.length > 0) {
+      const parsed = parseCitrixCnameChain(cnameChain, {
+        sourceHost: sourceHost ?? "global.g.nssvc.net",
+        resolvedIp,
+        confidence,
+        latencyMs,
+      });
+      if (parsed) return parsed;
+    }
+    if (provider === "azure_afd" || provider === "cloudflare") {
+      const iataPop = buildPopFromIata(
+        strOrNull(p.code, 16) ?? strOrNull(p.region, 16),
+        provider,
+        confidence,
+        sourceHost,
+      );
+      if (iataPop) {
+        return {
+          ...iataPop,
+          resolvedIp,
+          latencyMs,
+          ...(cnameChain ? { cnameChain } : {}),
+        };
+      }
+    }
+    if (provider === "azure_w365" || provider === "cloud_pc_host") {
+      const azPop = buildPopFromAzureRegion(
+        strOrNull(p.region, 64) ?? strOrNull(p.code, 64),
+        provider,
+        confidence,
+        sourceHost,
+      );
+      if (azPop) {
+        return {
+          ...azPop,
+          resolvedIp,
+          latencyMs,
+          ...(cnameChain ? { cnameChain } : {}),
+        };
+      }
+      if (cnameChain && cnameChain.length > 0) {
+        const rdEntry = parseRdwebCnameRegion(cnameChain);
+        if (rdEntry) {
+          return {
+            provider,
+            code: rdEntry.code,
+            label: rdEntry.label,
+            cloudVendor: "Azure",
+            region: rdEntry.region ?? rdEntry.code,
+            city: rdEntry.city,
+            country: rdEntry.country,
+            latitude: rdEntry.lat,
+            longitude: rdEntry.lon,
+            cnameChain,
+            resolvedIp,
+            latencyMs,
+            confidence,
+            sourceHost,
+          };
+        }
+      }
+    }
+  }
+
+  return {
+    provider,
+    code: strOrDefault(p.code, "POP", 48),
+    label: strOrDefault(p.label, strOrDefault(p.code, "PoP", 48), 160),
+    cloudVendor,
+    region: strOrNull(p.region, 64),
+    city: strOrNull(p.city, 128),
+    country: strOrNull(p.country, 16),
+    latitude: rawLat,
+    longitude: rawLon,
+    ...(cnameChain ? { cnameChain } : {}),
+    resolvedIp,
+    latencyMs,
+    distanceKm: finiteOrNull(p.distanceKm),
+    fiberFloorMs: finiteOrNull(p.fiberFloorMs),
+    confidence,
+    sourceHost,
+  };
+}
+
+function normalizePopRouting(raw: unknown): PopRoutingTelemetry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const rawUser =
+    r.userLocation && typeof r.userLocation === "object" && !Array.isArray(r.userLocation)
+      ? (r.userLocation as Record<string, unknown>)
+      : null;
+
+  return {
+    userLocation: rawUser
+      ? {
+          city: strOrNull(rawUser.city, 128),
+          region: strOrNull(rawUser.region, 128),
+          country: strOrNull(rawUser.country, 16),
+          latitude: finiteOrNull(rawUser.latitude),
+          longitude: finiteOrNull(rawUser.longitude),
+          isp: strOrNull(rawUser.isp, 128),
+          colo: strOrNull(rawUser.colo, 16),
+        }
+      : null,
+    cloudflareEdge: normalizePopLocation(r.cloudflareEdge),
+    azureAfdEdge: normalizePopLocation(r.azureAfdEdge),
+    azureW365Gateway: normalizePopLocation(r.azureW365Gateway),
+    citrixPrimaryPop: normalizePopLocation(r.citrixPrimaryPop),
+    citrixContinuityPop: normalizePopLocation(r.citrixContinuityPop),
+    hostCloudRegion: normalizePopLocation(r.hostCloudRegion),
+  };
+}
+
+function pickHigherConfidencePop(
+  basePop: PopLocation | null | undefined,
+  incomingPop: PopLocation | null | undefined,
+): PopLocation | null {
+  if (!basePop) return incomingPop ?? null;
+  if (!incomingPop) return basePop;
+  return popConfidenceRank(incomingPop.confidence) >= popConfidenceRank(basePop.confidence)
+    ? incomingPop
+    : basePop;
+}
+
+function mergePopRouting(
+  base: PopRoutingTelemetry | null | undefined,
+  incoming: PopRoutingTelemetry | null | undefined,
+  edge: EdgeInfo | null,
+  hostRegion: string | null | undefined,
+  checks: DiagnosticCheck[],
+  edgeRttMs: number | null | undefined,
+): PopRoutingTelemetry | null {
+  if (!base && !incoming && !hostRegion) return null;
+
+  const derivedHostPop =
+    hostRegion ? buildPopFromAzureRegion(hostRegion, "cloud_pc_host", "device_verified", "Cloud PC / VDA Host") : null;
+
+  const merged: PopRoutingTelemetry = {
+    userLocation: base?.userLocation ?? incoming?.userLocation ?? null,
+    cloudflareEdge: pickHigherConfidencePop(base?.cloudflareEdge, incoming?.cloudflareEdge),
+    azureAfdEdge: pickHigherConfidencePop(base?.azureAfdEdge, incoming?.azureAfdEdge),
+    azureW365Gateway: pickHigherConfidencePop(base?.azureW365Gateway, incoming?.azureW365Gateway),
+    citrixPrimaryPop: pickHigherConfidencePop(base?.citrixPrimaryPop, incoming?.citrixPrimaryPop),
+    citrixContinuityPop: pickHigherConfidencePop(base?.citrixContinuityPop, incoming?.citrixContinuityPop),
+    hostCloudRegion: pickHigherConfidencePop(
+      base?.hostCloudRegion,
+      incoming?.hostCloudRegion ?? derivedHostPop,
+    ),
+  };
+
+  const hydrated = hydratePopDistances(merged, edge);
+  return attachPopLatencies(hydrated, checks, edgeRttMs);
 }
 
 function normalizeSpeed(raw: unknown): SpeedTelemetry | null {
@@ -258,6 +468,7 @@ function normalizeHostClient(raw: unknown): HostClientTelemetry | null {
       ? { rdpShortpathConfigured: hc.rdpShortpathConfigured }
       : {}),
     ...(hc.avdAgentStatus !== undefined ? { avdAgentStatus: strOrNull(hc.avdAgentStatus, 32) } : {}),
+    ...(hc.hostRegion !== undefined ? { hostRegion: strOrNull(hc.hostRegion, 64) } : {}),
     ...(plugins ? { plugins } : {}),
   };
 }
@@ -324,6 +535,23 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
     new Set<CheckOrigin>([...base.context.sources, ...incoming.context.sources]),
   );
 
+  const mergedEdge = incoming.edge ?? base.edge;
+  const mergedSpeed = incoming.speed ?? base.speed;
+  const mergedChecks = Array.from(byId.values());
+  const mergedHostClient = incoming.hostClient
+    ? {
+        ...(base.hostClient ?? {}),
+        ...incoming.hostClient,
+        plugins:
+          base.hostClient?.plugins || incoming.hostClient.plugins
+            ? {
+                ...(base.hostClient?.plugins ?? {}),
+                ...(incoming.hostClient.plugins ?? {}),
+              }
+            : undefined,
+      }
+    : (base.hostClient ?? null);
+
   return {
     schemaVersion: "1.0",
     context: {
@@ -336,8 +564,8 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
       completedAt: incoming.context.completedAt || new Date().toISOString(),
       sources,
     },
-    edge: incoming.edge ?? base.edge,
-    speed: incoming.speed ?? base.speed,
+    edge: mergedEdge,
+    speed: mergedSpeed,
     webrtc: incoming.webrtc ?? base.webrtc,
     localClient: incoming.localClient
       ? {
@@ -352,20 +580,16 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
               : undefined,
         }
       : base.localClient,
-    hostClient: incoming.hostClient
-      ? {
-          ...(base.hostClient ?? {}),
-          ...incoming.hostClient,
-          plugins:
-            base.hostClient?.plugins || incoming.hostClient.plugins
-              ? {
-                  ...(base.hostClient?.plugins ?? {}),
-                  ...(incoming.hostClient.plugins ?? {}),
-                }
-              : undefined,
-        }
-      : (base.hostClient ?? null),
-    checks: Array.from(byId.values()),
+    hostClient: mergedHostClient,
+    popRouting: mergePopRouting(
+      base.popRouting,
+      incoming.popRouting,
+      mergedEdge,
+      mergedHostClient?.hostRegion,
+      mergedChecks,
+      mergedSpeed?.edgeRttMs,
+    ),
+    checks: mergedChecks,
   };
 }
 
@@ -446,8 +670,29 @@ export function parseImportedScanJson(raw: unknown): ScanReport {
       webrtc: normalizeWebRtc(obj.webrtc),
       localClient: normalizeLocalClient(obj.localClient),
       hostClient: normalizeHostClient(obj.hostClient),
+      popRouting: normalizePopRouting(obj.popRouting),
       checks,
     };
+
+    const hydratedPop = normalizedReport.popRouting
+      ? attachPopLatencies(
+          hydratePopDistances(normalizedReport.popRouting, normalizedReport.edge),
+          normalizedReport.checks,
+          normalizedReport.speed?.edgeRttMs,
+        )
+      : normalizedReport.hostClient?.hostRegion
+        ? mergePopRouting(
+            null,
+            null,
+            normalizedReport.edge,
+            normalizedReport.hostClient.hostRegion,
+            normalizedReport.checks,
+            normalizedReport.speed?.edgeRttMs,
+          )
+        : null;
+    if (hydratedPop) {
+      normalizedReport.popRouting = hydratedPop;
+    }
 
     return sanitizeReportForExport(normalizedReport, false);
   }

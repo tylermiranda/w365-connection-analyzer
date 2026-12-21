@@ -79,8 +79,72 @@ export interface EdgeInfo {
   city: string | null;
   region: string | null;
   country: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  continent?: string | null;
+  timezone?: string | null;
   tlsVersion: string | null;
   httpProtocol: string | null;
+}
+
+export type PopProvider =
+  | "azure_afd"
+  | "azure_w365"
+  | "citrix_gateway"
+  | "cloudflare"
+  | "cloud_pc_host";
+
+export type PopConfidence =
+  | "device_verified"
+  | "doh_resolved"
+  | "edge_estimated"
+  | "inferred";
+
+export interface PopLocation {
+  provider: PopProvider;
+  code: string;
+  label: string;
+  cloudVendor?: "Azure" | "AWS" | "Cloudflare" | "Custom" | null;
+  region?: string | null;
+  city?: string | null;
+  country?: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  cnameChain?: string[];
+  resolvedIp?: string | null;
+  latencyMs?: number | null;
+  distanceKm?: number | null;
+  fiberFloorMs?: number | null;
+  confidence: PopConfidence;
+  sourceHost?: string | null;
+}
+
+export interface PopUserLocation {
+  city: string | null;
+  region: string | null;
+  country: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  isp: string | null;
+  colo: string | null;
+}
+
+export interface PopRoutingTelemetry {
+  userLocation: PopUserLocation | null;
+  cloudflareEdge?: PopLocation | null;
+  azureAfdEdge?: PopLocation | null;
+  azureW365Gateway?: PopLocation | null;
+  citrixPrimaryPop?: PopLocation | null;
+  citrixContinuityPop?: PopLocation | null;
+  hostCloudRegion?: PopLocation | null;
+}
+
+export interface PopHintResponse {
+  ok: true;
+  colo: string | null;
+  afdEdgeIata: string | null;
+  w365GatewayRegion: string | null;
+  rdwebRegion: string | null;
 }
 
 export interface SpeedTelemetry {
@@ -148,6 +212,7 @@ export interface HostClientTelemetry {
   hdxDirectFirewallReady?: boolean | null;
   rdpShortpathConfigured?: boolean | null;
   avdAgentStatus?: string | null;
+  hostRegion?: string | null;
   plugins?: Partial<Record<PluginCheckId, PluginDetectionInfo>>;
 }
 
@@ -171,6 +236,7 @@ export interface ScanReport {
   webrtc: WebRtcNatTelemetry | null;
   localClient: LocalClientTelemetry | null;
   hostClient?: HostClientTelemetry | null;
+  popRouting?: PopRoutingTelemetry | null;
   checks: DiagnosticCheck[];
 }
 
@@ -274,6 +340,12 @@ export interface AiScanSnapshot {
     hdxDirectFirewallReady?: boolean | null;
     rdpShortpathConfigured?: boolean | null;
     avdAgentStatus?: string | null;
+  } | null;
+  pops?: {
+    azureAfdColo?: string | null;
+    w365GatewayRegion?: string | null;
+    citrixPrimaryPop?: string | null;
+    hostCloudRegion?: string | null;
   } | null;
   checks: AiScanCheckSnapshot[];
 }

@@ -41,6 +41,7 @@ import {
   runBrowserCapabilityCheck,
   runSpeedAndLatencyProbes,
 } from "./probes/network";
+import { attachPopLatencies, runBrowserPopDiscovery } from "./probes/pops";
 import { runWebRtcStunProbe } from "./probes/webrtc";
 import { renderAiAndExportCard, type AiUiState } from "./ui/ai-panel";
 import {
@@ -60,7 +61,19 @@ import {
 } from "./ui/deep-scan-modal";
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
 import { renderAllClearBanner, renderDeepScanScorecard } from "./ui/deep-scan-panel";
+import { GlobeController } from "./ui/globe-canvas";
+import {
+  buildGlobeSceneData,
+  renderPopGlobePanel,
+  type GlobeRouteFilter,
+} from "./ui/pop-map-panel";
 import { renderVerdictAndSchematic } from "./ui/path-map";
+import {
+  createInitialScanStages,
+  renderLiveScanStage,
+  type ScanStageId,
+  type ScanStageItem,
+} from "./ui/scan-stage";
 import {
   parseSessionUploadHash,
   renderSessionUploadDialogInner,
@@ -68,6 +81,10 @@ import {
   type SessionUploadUiState,
 } from "./ui/session-upload";
 import { mountStatsPage } from "./ui/stats-page";
+import {
+  renderLatencyAndWaterfallCard,
+  renderVdiExperiencePredictor,
+} from "./ui/telemetry-visuals";
 import {
   parseTipAmountOption,
   renderTipJarCard,
@@ -89,6 +106,9 @@ interface AppState {
   tableFilter: "all" | "deep" | "host" | "passed" | "warnings" | "w365" | "citrix" | "plugins";
   expandedCheckId: string | null;
   deepScanJustMerged: boolean;
+  globeRouteFilter: GlobeRouteFilter;
+  globeFocusNode: string | null;
+  scanStages: ScanStageItem[];
   turnstileSiteKey: string;
   companion: CompanionUiState;
   deepScanPrompt: DeepScanPromptUiState;
@@ -118,6 +138,9 @@ const state: AppState = {
   tableFilter: "all",
   expandedCheckId: null,
   deepScanJustMerged: false,
+  globeRouteFilter: "all",
+  globeFocusNode: null,
+  scanStages: [],
   turnstileSiteKey: "",
   companion: {
     osTab: typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows",
@@ -184,6 +207,25 @@ let lastLocalOsTab: "windows" | "macos" =
 let clientErrorsSent = 0;
 const turnstileWidgets = new Map<string, string>();
 const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
+const globeController = new GlobeController({
+  onNodeSelect: (node) => {
+    state.globeFocusNode = node?.id ?? null;
+    document.querySelectorAll<HTMLElement>("[data-globe-focus]").forEach((el) => {
+      el.classList.toggle("active", el.dataset.globeFocus === state.globeFocusNode);
+    });
+  },
+});
+
+function updateScanStage(id: ScanStageId, status: ScanStageItem["status"], metric: string) {
+  const stage = state.scanStages.find((s) => s.id === id);
+  if (!stage) return;
+  stage.status = status;
+  stage.metric = metric;
+  const host = document.getElementById("live-scan-stage-mount");
+  if (host) {
+    host.innerHTML = renderLiveScanStage(state.scanStages, state.isRunning);
+  }
+}
 
 function detectClientFamilies(): { osFamily: OsFamily; browserFamily: BrowserFamily } {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
@@ -367,19 +409,88 @@ async function runBrowserCheck() {
   state.netscalerFqdn = nsCheck.normalized;
   state.isRunning = true;
   state.ai.lastResponse = null;
+  state.scanStages = createInitialScanStages(state.profile);
   render();
 
   const startedPerf = performance.now();
   const startedAt = new Date().toISOString();
   const browserCapCheck = runBrowserCapabilityCheck();
 
-  const [edge, speed, endpointChecks, webrtcRes] = await Promise.all([
-    fetchEdgeInfo(),
-    runSpeedAndLatencyProbes(),
-    runBrowserEndpointProbes(state.profile, state.workspaceFqdn, state.netscalerFqdn),
+  const edgePromise = fetchEdgeInfo().then((e) => {
+    updateScanStage(
+      "edge",
+      "done",
+      e?.colo ? `${e.colo}${e.city ? ` · ${e.city}` : ""}` : "Edge ready",
+    );
+    return e;
+  });
+
+  const speedPromise = runSpeedAndLatencyProbes().then((s) => {
+    updateScanStage(
+      "speed",
+      "done",
+      s.downloadMbps !== null
+        ? `${s.downloadMbps} Mbps · ${s.edgeRttMs ?? "--"} ms`
+        : s.edgeRttMs !== null
+          ? `${s.edgeRttMs} ms RTT`
+          : "Complete",
+    );
+    return s;
+  });
+
+  const popPromise = edgePromise.then((e) =>
+    runBrowserPopDiscovery(state.profile, e).then((p) => {
+      const afd = p.azureAfdEdge?.code ?? p.azureW365Gateway?.code;
+      const ctx = p.citrixPrimaryPop?.city?.split(",")[0] ?? p.citrixPrimaryPop?.code;
+      const label = [afd, ctx].filter(Boolean).join(" / ") || "Estimated";
+      updateScanStage("pops", "done", label);
+      return p;
+    }),
+  );
+
+  const endpointsPromise = runBrowserEndpointProbes(
+    state.profile,
+    state.workspaceFqdn,
+    state.netscalerFqdn,
+  ).then((list) => {
+    const w365List = list.filter((c) => c.category === "w365_native");
+    const ctxList = list.filter(
+      (c) => c.category === "citrix_gateway" || c.category === "citrix_custom",
+    );
+    if (state.profile !== "citrix") {
+      const ok = w365List.filter((c) => c.status === "pass" || c.status === "warn").length;
+      updateScanStage("w365", "done", `${ok}/${w365List.length} reachable`);
+    }
+    if (state.profile !== "w365") {
+      const ok = ctxList.filter((c) => c.status === "pass" || c.status === "warn").length;
+      updateScanStage("citrix", "done", `${ok}/${ctxList.length} reachable`);
+    }
+    return list;
+  });
+
+  const webrtcPromise =
     state.profile === "w365"
       ? Promise.resolve({ telemetry: null, checks: [] as DiagnosticCheck[] })
-      : runWebRtcStunProbe(),
+      : runWebRtcStunProbe().then((w) => {
+          const nat = w.telemetry?.natType;
+          const label =
+            nat === "endpoint_independent"
+              ? "Full Cone"
+              : nat === "symmetric"
+                ? "Symmetric NAT"
+                : nat === "blocked"
+                  ? "UDP Blocked"
+                  : "Complete";
+          updateScanStage("webrtc", "done", label);
+          return w;
+        });
+
+  const [edge, speed, popRoutingRaw, endpointChecks, webrtcRes] = await Promise.all([
+    edgePromise,
+    speedPromise,
+    popPromise,
+    endpointsPromise,
+    webrtcPromise,
   ]);
 
   const edgeChecks = buildEdgeChecks(edge, speed);
@@ -389,6 +500,8 @@ async function runBrowserCheck() {
     ...endpointChecks,
     ...webrtcRes.checks,
   ];
+
+  const popRouting = attachPopLatencies(popRoutingRaw, allChecks, speed.edgeRttMs);
 
   const browserReport: ScanReport = {
     schemaVersion: "1.0",
@@ -407,6 +520,7 @@ async function runBrowserCheck() {
     webrtc: webrtcRes.telemetry,
     localClient: state.report?.localClient ?? null,
     hostClient: state.report?.hostClient ?? null,
+    popRouting,
     checks: allChecks,
   };
 
@@ -424,7 +538,14 @@ async function runBrowserCheck() {
   }
 
   state.isRunning = false;
+  state.globeFocusNode =
+    state.report?.popRouting?.azureAfdEdge || state.report?.popRouting?.azureW365Gateway
+      ? "w365"
+      : state.report?.popRouting?.citrixPrimaryPop
+        ? "citrix"
+        : "user";
   render();
+  globeController.resetView();
 
   if (state.report && state.analysis) {
     const { osFamily, browserFamily } = detectClientFamilies();
@@ -1106,7 +1227,17 @@ function render() {
         </div>
       </section>
 
+      <div id="live-scan-stage-mount">
+        ${renderLiveScanStage(state.scanStages, state.isRunning)}
+      </div>
+
       ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning)}
+
+      ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode)}
+
+      ${renderVdiExperiencePredictor(state.report, state.analysis)}
+
+      ${renderLatencyAndWaterfallCard(state.report, state.expandedCheckId)}
 
       ${renderDeepScanScorecard(state.report, state.analysis, { justMerged: state.deepScanJustMerged })}
 
@@ -1196,6 +1327,7 @@ function render() {
       <ul style="margin:0 0 16px; padding-left:18px; color:var(--muted); font-size:13.5px;">
         <li><strong>Zero sign-in &amp; zero credentials:</strong> This tool never requests Microsoft, Entra ID, or Citrix credentials.</li>
         <li><strong>Direct device probes:</strong> Endpoint checks run from your browser or local companion script, never proxied from our server.</li>
+        <li><strong>PoP discovery &amp; 3D globe:</strong> Your approximate city-level location comes from Cloudflare Edge (<code class="mono">/api/edge</code>, rounded to ~1 km) solely to render the client-side 3D globe with zero external map tile servers. In browser-only mode, Citrix &amp; RDWeb CNAME PoPs are resolved via public DNS-over-HTTPS (<code class="mono">dns.google</code>, fallback <code class="mono">cloudflare-dns.com</code>) and Azure Front Door headers are estimated from our nearest Cloudflare Worker (<code class="mono">/api/pop-hint</code>); the Deep Local Script verifies both directly on your device.</li>
         <li><strong>Strict script privacy:</strong> The static SHA-256 companion scripts never read your OS username or Wi-Fi SSID.</li>
         <li><strong>15-minute ephemeral auto-upload:</strong> Optional script auto-upload stores JSON in Cloudflare D1 for at most 15 minutes using a dual-slot session token shared between your local device and Cloud PC / VDA host check; each payload is scrubbed immediately upon merge and the session deletes once both complete or expire.</li>
         <li><strong>Workers AI &amp; Turnstile:</strong> Optional AI analysis uses zero-data-retention Cloudflare Workers AI with IP and hostname redaction enabled by default, protected by invisible Cloudflare Turnstile subject to the <a href="${DOC_LINKS.turnstilePrivacy}" target="_blank" rel="noopener noreferrer" style="color:var(--accent); font-weight:600;">Cloudflare Turnstile Privacy Addendum</a>.</li>
@@ -1213,6 +1345,15 @@ function render() {
   `;
 
   wireEvents();
+  const globeViewport = document.getElementById("globe-viewport");
+  if (globeViewport) {
+    globeController.mount(globeViewport);
+    globeController.updateScene(buildGlobeSceneData(state.report));
+    globeController.setRouteFilter(state.globeRouteFilter);
+    if (state.globeFocusNode) {
+      globeController.focusNode(state.globeFocusNode);
+    }
+  }
   walkthrough.syncPosition();
 }
 
@@ -1367,6 +1508,66 @@ function wireEvents() {
       const id = row.dataset.expandCheck ?? null;
       state.expandedCheckId = state.expandedCheckId === id ? null : id;
       render();
+    });
+  });
+
+  // 3D Globe controls, route filters, PoP card focus & Waterfall jump
+  document.getElementById("btn-globe-zoom-in")?.addEventListener("click", () => {
+    globeController.zoomBy(0.28);
+  });
+  document.getElementById("btn-globe-zoom-out")?.addEventListener("click", () => {
+    globeController.zoomBy(-0.28);
+  });
+  document.getElementById("btn-globe-reset")?.addEventListener("click", () => {
+    state.globeRouteFilter = "all";
+    globeController.setRouteFilter("all");
+    globeController.resetView();
+    document.querySelectorAll<HTMLButtonElement>("[data-globe-route]").forEach((b) => {
+      const active = b.dataset.globeRoute === "all";
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-globe-route]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const route = (btn.dataset.globeRoute ?? "all") as GlobeRouteFilter;
+      state.globeRouteFilter = route;
+      globeController.setRouteFilter(route);
+      if (route !== "all") {
+        state.globeFocusNode = route;
+      }
+      document.querySelectorAll<HTMLButtonElement>("[data-globe-route]").forEach((b) => {
+        const active = b.dataset.globeRoute === route;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      document.querySelectorAll<HTMLElement>("[data-globe-focus]").forEach((el) => {
+        el.classList.toggle("active", el.dataset.globeFocus === state.globeFocusNode);
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-globe-focus]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const key = card.dataset.globeFocus ?? null;
+      if (!key) return;
+      state.globeFocusNode = key;
+      globeController.focusNode(key);
+      document.querySelectorAll<HTMLElement>("[data-globe-focus]").forEach((el) => {
+        el.classList.toggle("active", el.dataset.globeFocus === key);
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-wf-check-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.wfCheckId ?? null;
+      if (!id) return;
+      state.tableFilter = "all";
+      state.expandedCheckId = id;
+      render();
+      document.getElementById("diagnostics-ledger")?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
 

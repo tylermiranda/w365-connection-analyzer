@@ -87,6 +87,37 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
 
   if (clone.edge) {
     clone.edge.ip = maskIpString(clone.edge.ip);
+    if (typeof clone.edge.latitude === "number" && Number.isFinite(clone.edge.latitude)) {
+      clone.edge.latitude = Math.round(clone.edge.latitude * 10) / 10;
+    }
+    if (typeof clone.edge.longitude === "number" && Number.isFinite(clone.edge.longitude)) {
+      clone.edge.longitude = Math.round(clone.edge.longitude * 10) / 10;
+    }
+  }
+
+  if (clone.popRouting) {
+    if (clone.popRouting.userLocation) {
+      const ul = clone.popRouting.userLocation;
+      if (typeof ul.latitude === "number" && Number.isFinite(ul.latitude)) {
+        ul.latitude = Math.round(ul.latitude * 10) / 10;
+      }
+      if (typeof ul.longitude === "number" && Number.isFinite(ul.longitude)) {
+        ul.longitude = Math.round(ul.longitude * 10) / 10;
+      }
+    }
+    for (const key of [
+      "cloudflareEdge",
+      "azureAfdEdge",
+      "azureW365Gateway",
+      "citrixPrimaryPop",
+      "citrixContinuityPop",
+      "hostCloudRegion",
+    ] as const) {
+      const node = clone.popRouting[key];
+      if (node && node.resolvedIp) {
+        node.resolvedIp = maskIpString(node.resolvedIp);
+      }
+    }
   }
 
   if (clone.webrtc) {

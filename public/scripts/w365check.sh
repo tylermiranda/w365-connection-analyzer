@@ -57,7 +57,7 @@ else
 fi
 
 python3 - "$PROFILE" "$PLUGINS" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
-import datetime, glob, json, os, platform, re, socket, ssl, stat, struct, subprocess, sys, time
+import datetime, glob, json, os, platform, re, socket, ssl, stat, struct, subprocess, sys, time, urllib.error, urllib.request
 
 profile, raw_plugins, workspace_fqdn, netscaler_fqdn, dry_run_flag, out_file = sys.argv[1:7]
 dry_run = dry_run_flag == "1"
@@ -601,11 +601,176 @@ def probe_macos_plugins():
 
 stun_results = []
 nat_type = "unknown"
+pop_routing = None
+
+def resolve_cname_and_ip(hostname):
+    cnames = []
+    resolved_ip = None
+    try:
+        out = subprocess.check_output(["dig", "+short", hostname, "A"], stderr=subprocess.DEVNULL, timeout=3).decode("utf-8", "ignore")
+        for line in out.splitlines():
+            tok = line.strip().rstrip(".")
+            if not tok:
+                continue
+            if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", tok):
+                if not resolved_ip:
+                    resolved_ip = tok
+            elif "." in tok:
+                cnames.append(tok)
+    except Exception:
+        try:
+            resolved_ip = socket.gethostbyname(hostname)
+        except Exception:
+            pass
+    return cnames, resolved_ip
+
+def probe_azure_health_headers(url):
+    edge_ref = None
+    wvd_region = None
+    set_cookie = None
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            edge_ref = resp.headers.get("x-msedge-ref")
+            wvd_region = resp.headers.get("x-ms-wvd-service-region")
+            set_cookie = resp.headers.get("set-cookie")
+    except urllib.error.HTTPError as err:
+        if err.headers:
+            edge_ref = err.headers.get("x-msedge-ref")
+            wvd_region = err.headers.get("x-ms-wvd-service-region")
+            set_cookie = err.headers.get("set-cookie")
+    except Exception:
+        pass
+    afd_iata = None
+    if edge_ref:
+        m = re.search(r"Ref\s+B:\s*([A-Z]{3})", edge_ref, re.I)
+        if m:
+            afd_iata = m.group(1).upper()
+    if not wvd_region and set_cookie:
+        mc = re.search(r"rdgateway-[^-]+-([A-Z0-9]{2,8})-r\d+\.wvd\.microsoft\.com", set_cookie, re.I)
+        if mc:
+            wvd_region = mc.group(1).upper()
+    return afd_iata, wvd_region
+
+def build_device_pop_routing():
+    azure_afd = None
+    azure_w365 = None
+    ctx_primary = None
+    ctx_sc = None
+    if profile in ("all", "w365"):
+        afd_iata, afd_reg = probe_azure_health_headers("https://afdfp-rdgateway-r1.wvd.microsoft.com/api/health")
+        _, rdw_reg = probe_azure_health_headers("https://rdweb.wvd.microsoft.com/api/health")
+        rdw_cnames, rdw_ip = resolve_cname_and_ip("rdweb.wvd.microsoft.com")
+        if afd_iata:
+            azure_afd = {
+                "provider": "azure_afd",
+                "code": afd_iata,
+                "label": f"Azure Front Door {afd_iata}",
+                "region": afd_iata,
+                "latitude": None,
+                "longitude": None,
+                "confidence": "device_verified",
+                "sourceHost": "afdfp-rdgateway-r1.wvd.microsoft.com",
+            }
+        gw_code = afd_reg or rdw_reg
+        if gw_code or rdw_cnames:
+            azure_w365 = {
+                "provider": "azure_w365",
+                "code": gw_code or "W365",
+                "label": f"Azure {gw_code}" if gw_code else "Windows 365 Gateway",
+                "region": gw_code,
+                "latitude": None,
+                "longitude": None,
+                "cnameChain": rdw_cnames,
+                "resolvedIp": rdw_ip,
+                "confidence": "device_verified",
+                "sourceHost": "afdfp-rdgateway-r1.wvd.microsoft.com",
+            }
+    if profile in ("all", "citrix"):
+        c1_cnames, c1_ip = resolve_cname_and_ip("global.g.nssvc.net")
+        if c1_cnames or c1_ip:
+            ctx_primary = {
+                "provider": "citrix_gateway",
+                "code": "citrix-pop",
+                "label": "Citrix Gateway PoP",
+                "region": None,
+                "latitude": None,
+                "longitude": None,
+                "cnameChain": c1_cnames,
+                "resolvedIp": c1_ip,
+                "confidence": "device_verified",
+                "sourceHost": "global.g.nssvc.net",
+            }
+        c2_cnames, c2_ip = resolve_cname_and_ip("global-s.g.nssvc.net")
+        if c2_cnames or c2_ip:
+            ctx_sc = {
+                "provider": "citrix_gateway",
+                "code": "citrix-sc-pop",
+                "label": "Citrix Service Continuity PoP",
+                "region": None,
+                "latitude": None,
+                "longitude": None,
+                "cnameChain": c2_cnames,
+                "resolvedIp": c2_ip,
+                "confidence": "device_verified",
+                "sourceHost": "global-s.g.nssvc.net",
+            }
+    return {
+        "userLocation": None,
+        "cloudflareEdge": None,
+        "azureAfdEdge": azure_afd,
+        "azureW365Gateway": azure_w365,
+        "citrixPrimaryPop": ctx_primary,
+        "citrixContinuityPop": ctx_sc,
+        "hostCloudRegion": None,
+    }
 
 if dry_run:
     gateway_rtt_ms = 2.4
     path_mtu = 1500
     vpn_detected = []
+    pop_routing = {
+        "userLocation": None,
+        "cloudflareEdge": None,
+        "azureAfdEdge": {
+            "provider": "azure_afd",
+            "code": "DFW",
+            "label": "Azure Front Door DFW",
+            "region": "DFW",
+            "latitude": None,
+            "longitude": None,
+            "confidence": "device_verified",
+            "sourceHost": "afdfp-rdgateway-r1.wvd.microsoft.com",
+        },
+        "azureW365Gateway": {
+            "provider": "azure_w365",
+            "code": "SCUS",
+            "label": "Azure SCUS",
+            "region": "SCUS",
+            "latitude": None,
+            "longitude": None,
+            "confidence": "device_verified",
+            "sourceHost": "afdfp-rdgateway-r1.wvd.microsoft.com",
+        },
+        "citrixPrimaryPop": {
+            "provider": "citrix_gateway",
+            "code": "az-us-c",
+            "label": "Citrix Gateway PoP",
+            "region": "centralus",
+            "latitude": None,
+            "longitude": None,
+            "cnameChain": [
+                "global-usc.g.nssvc.net.akadns.net",
+                "az-us-c.g.nssvc.net",
+                "lb-sn-ngs-production.centralus.cloudapp.azure.com",
+            ],
+            "resolvedIp": "20.12.221.119",
+            "confidence": "device_verified",
+            "sourceHost": "global.g.nssvc.net",
+        },
+        "citrixContinuityPop": None,
+        "hostCloudRegion": None,
+    }
     add_check("L-LOCAL-GATEWAY", "local_network", "Local Router / Gateway RTT", "192.168.1.1", "ICMP", "pass", 2.4, "not_applicable", None, "Dry-run synthetic check.")
     add_check("L-LOCAL-MTU", "local_network", "Path MTU Discovery", "1.1.1.1 (DF bit set)", "ICMP / IP", "pass", None, "not_applicable", None, "Unfragmented Path MTU is 1500 bytes.", soft=True)
     add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478", "UDP 3478", "pass", 22.0, "not_applicable", None, "Dry-run synthetic check.", soft=True)
@@ -702,6 +867,8 @@ else:
         probe_dtls_udp443("L-CTX-CUSTOM-NETSCALER-UDP", "citrix_custom", "Custom NetScaler Gateway EDT", netscaler_fqdn,
                           f"Allow outbound UDP 443 (DTLS 1.2) to {netscaler_fqdn}.")
 
+    pop_routing = build_device_pop_routing()
+
 completed_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 report = {
     "schemaVersion": "1.0",
@@ -737,6 +904,7 @@ report = {
         "plugins": plugin_telemetry,
         "hostMode": False,
     },
+    "popRouting": pop_routing,
     "checks": checks,
 }
 

@@ -1,4 +1,5 @@
-import type { EdgeInfo, HealthResponse } from "../shared/types";
+import type { EdgeInfo, HealthResponse, PopHintResponse } from "../shared/types";
+import { parseAzureEdgeRefHeader, parseAzureWvdRegionHeader } from "../shared/pops";
 import { SCRIPT_HASHES } from "../shared/script-hashes.generated";
 
 export const CLOUDFLARE_DUMMY_SECRET = "1x0000000000000000000000000000000AA";
@@ -225,6 +226,19 @@ export function handleHealth(env: WorkerEnv): Response {
   return jsonResponse(body, 200);
 }
 
+function parseRoundedCoord(raw: unknown): number | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.round(raw * 100) / 100;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= -180 && parsed <= 180) {
+      return Math.round(parsed * 100) / 100;
+    }
+  }
+  return null;
+}
+
 export function handleEdge(request: Request): Response {
   const cf = (request as Request & { cf?: Record<string, unknown> }).cf ?? {};
   const ip =
@@ -240,8 +254,67 @@ export function handleEdge(request: Request): Response {
     city: typeof cf.city === "string" ? cf.city : null,
     region: typeof cf.region === "string" ? cf.region : null,
     country: typeof cf.country === "string" ? cf.country : null,
+    latitude: parseRoundedCoord(cf.latitude),
+    longitude: parseRoundedCoord(cf.longitude),
+    continent: typeof cf.continent === "string" ? cf.continent : null,
+    timezone: typeof cf.timezone === "string" ? cf.timezone : null,
     tlsVersion: typeof cf.tlsVersion === "string" ? cf.tlsVersion : null,
     httpProtocol: typeof cf.httpProtocol === "string" ? cf.httpProtocol : null,
+  };
+  return jsonResponse(body, 200);
+}
+
+/**
+ * Performs lightweight edge-local HEAD probes to Microsoft's public WVD / AFD health endpoints
+ * from the user's nearest Cloudflare Edge colo so browser-only scans can estimate the user's
+ * Azure Front Door Edge PoP (x-msedge-ref IATA) and W365 service region (x-ms-wvd-service-region).
+ * Deep Local Script upgrades these to 100% device-verified values.
+ */
+export async function handlePopHint(
+  request: Request,
+  fetchFn: typeof fetch = fetch,
+): Promise<Response> {
+  const cf = (request as Request & { cf?: Record<string, unknown> }).cf ?? {};
+  const colo = typeof cf.colo === "string" ? cf.colo : null;
+
+  const probeHead = async (url: string): Promise<Headers | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetchFn(url, {
+        method: "HEAD",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      return res.headers;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const [afdHeaders, rdwebHeaders] = await Promise.all([
+    probeHead("https://afdfp-rdgateway-r1.wvd.microsoft.com/api/health"),
+    probeHead("https://rdweb.wvd.microsoft.com/api/health"),
+  ]);
+
+  const afdEdgeIata = parseAzureEdgeRefHeader(afdHeaders?.get("x-msedge-ref"));
+  const w365GatewayRegion = parseAzureWvdRegionHeader(
+    afdHeaders?.get("x-ms-wvd-service-region"),
+    afdHeaders?.get("set-cookie"),
+  );
+  const rdwebRegion = parseAzureWvdRegionHeader(
+    rdwebHeaders?.get("x-ms-wvd-service-region"),
+    rdwebHeaders?.get("set-cookie"),
+  );
+
+  const body: PopHintResponse = {
+    ok: true,
+    colo,
+    afdEdgeIata,
+    w365GatewayRegion,
+    rdwebRegion,
   };
   return jsonResponse(body, 200);
 }

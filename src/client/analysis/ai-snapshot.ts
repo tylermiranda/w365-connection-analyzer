@@ -111,6 +111,14 @@ export function buildAiScanSnapshot(
           avdAgentStatus: safe.hostClient.avdAgentStatus?.slice(0, 24) ?? null,
         }
       : null,
+    pops: safe.popRouting
+      ? {
+          azureAfdColo: safe.popRouting.azureAfdEdge?.code?.slice(0, 24) ?? null,
+          w365GatewayRegion: safe.popRouting.azureW365Gateway?.code?.slice(0, 24) ?? null,
+          citrixPrimaryPop: safe.popRouting.citrixPrimaryPop?.label?.slice(0, 48) ?? null,
+          hostCloudRegion: safe.popRouting.hostCloudRegion?.code?.slice(0, 24) ?? null,
+        }
+      : null,
     checks,
   };
 }

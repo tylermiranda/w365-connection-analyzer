@@ -59,7 +59,7 @@ export async function runSpeedAndLatencyProbes(): Promise<SpeedTelemetry> {
     // Continue to timed samples
   }
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 10; i++) {
     const t0 = performance.now();
     try {
       const res = await fetch(`/api/speed?bytes=10240&n=${i}&t=${Date.now()}`, {
