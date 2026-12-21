@@ -4,9 +4,34 @@ import {
   type FiberEfficiencyResult,
 } from "../../shared/pops";
 import type { AnalysisResult, PopLocation, ScanReport } from "../../shared/types";
-import type { GlobeArc, GlobeNode, GlobeSceneData } from "./globe-canvas";
+import type { GlobeArc, GlobeNode, GlobeSceneData, MapProjectionMode } from "./globe-canvas";
 
 export type GlobeRouteFilter = "all" | "w365" | "citrix" | "host";
+
+const US_STATE_SHORT: Record<string, string> = {
+  alabama: "AL", alaska: "AK", arizona: "AZ", arkansas: "AR", california: "CA",
+  colorado: "CO", connecticut: "CT", delaware: "DE", florida: "FL", georgia: "GA",
+  hawaii: "HI", idaho: "ID", illinois: "IL", indiana: "IN", iowa: "IA",
+  kansas: "KS", kentucky: "KY", louisiana: "LA", maine: "ME", maryland: "MD",
+  massachusetts: "MA", michigan: "MI", minnesota: "MN", mississippi: "MS", missouri: "MO",
+  montana: "MT", nebraska: "NE", nevada: "NV", "new hampshire": "NH", "new jersey": "NJ",
+  "new mexico": "NM", "new york": "NY", "north carolina": "NC", "north dakota": "ND",
+  ohio: "OH", oklahoma: "OK", oregon: "OR", pennsylvania: "PA", "rhode island": "RI",
+  "south carolina": "SC", "south dakota": "SD", tennessee: "TN", texas: "TX", utah: "UT",
+  vermont: "VT", virginia: "VA", washington: "WA", "west virginia": "WV",
+  wisconsin: "WI", wyoming: "WY",
+};
+
+function formatCompactCity(city: string | null | undefined, region: string | null | undefined, country: string | null | undefined): string {
+  const cleanCity = city?.trim() ?? "";
+  const regTrim = region?.trim() ?? "";
+  const abbr = US_STATE_SHORT[regTrim.toLowerCase()] ?? (regTrim.length === 2 ? regTrim.toUpperCase() : "");
+  if (cleanCity && abbr) return `${cleanCity}, ${abbr}`;
+  if (cleanCity && country) return `${cleanCity}, ${country}`;
+  if (cleanCity) return cleanCity;
+  if (abbr) return abbr;
+  return country ?? "Your Location";
+}
 
 function escapeHtml(s: string): string {
   return s
@@ -68,12 +93,13 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
   const u = pops.userLocation;
   let userNode: GlobeNode | null = null;
   if (u && u.latitude !== null && u.longitude !== null) {
-    const cityLabel = [u.city, u.region].filter(Boolean).join(", ") || u.country || "Your Location";
+    const cityLabel = formatCompactCity(u.city, u.region, u.country);
     userNode = {
       id: "user",
       lat: u.latitude,
       lon: u.longitude,
       label: cityLabel,
+      shortLabel: cityLabel,
       sub: `Your Approx. Location${u.colo ? ` · CF ${u.colo}` : ""}`,
       color: "#ffffff",
       kind: "user",
@@ -89,11 +115,13 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
       pops.azureAfdEdge && pops.azureW365Gateway && pops.azureW365Gateway.code !== pops.azureAfdEdge.code
         ? ` → ${pops.azureW365Gateway.code}`
         : "";
+    const cityShort = (w365Pop.city ?? w365Pop.code).split(",")[0].trim();
     w365Node = {
       id: "w365",
       lat: w365Pop.latitude,
       lon: w365Pop.longitude,
       label: `${w365Pop.code} · ${w365Pop.city ?? w365Pop.label}`,
+      shortLabel: `${w365Pop.code} · ${cityShort}`,
       sub: `Azure / W365${gwNote}${w365Pop.latencyMs ? ` · ${w365Pop.latencyMs} ms` : ""}`,
       color: "#10b981",
       kind: "w365",
@@ -106,22 +134,57 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
         from: userNode,
         to: w365Node,
         color: "#10b981",
-        glow: "rgba(16, 185, 129, 0.48)",
-        altitude: 0.14,
+        glow: "rgba(16, 185, 129, 0.55)",
       });
     }
+  }
+
+  // When AFD Edge and W365 Gateway region are in different cities, draw the Azure backbone leg too
+  const w365GwPop = pops.azureW365Gateway ?? null;
+  let w365GwNode: GlobeNode | null = null;
+  if (
+    w365Node &&
+    pops.azureAfdEdge &&
+    w365GwPop &&
+    w365GwPop.latitude !== null &&
+    w365GwPop.longitude !== null &&
+    Math.hypot(w365GwPop.latitude - w365Node.lat, w365GwPop.longitude - w365Node.lon) > 2.2
+  ) {
+    const gwCityShort = (w365GwPop.city ?? w365GwPop.code).split(",")[0].trim();
+    w365GwNode = {
+      id: "w365-gw",
+      lat: w365GwPop.latitude,
+      lon: w365GwPop.longitude,
+      label: `${w365GwPop.code} · ${w365GwPop.city ?? w365GwPop.label}`,
+      shortLabel: `Azure ${w365GwPop.code} (${gwCityShort})`,
+      sub: `W365 Gateway Service Region`,
+      color: "#34d399",
+      kind: "w365",
+    };
+    nodes.push(w365GwNode);
+    arcs.push({
+      id: "arc-w365-backbone",
+      routeGroup: "w365",
+      from: w365Node,
+      to: w365GwNode,
+      color: "#34d399",
+      glow: "rgba(52, 211, 153, 0.4)",
+      dashed: true,
+    });
   }
 
   const ctxPop = pops.citrixPrimaryPop ?? pops.citrixContinuityPop ?? null;
   let ctxNode: GlobeNode | null = null;
   if (ctxPop && ctxPop.latitude !== null && ctxPop.longitude !== null) {
+    const ctxCity = ctxPop.city ?? ctxPop.code;
     ctxNode = {
       id: "citrix",
       lat: ctxPop.latitude,
       lon: ctxPop.longitude,
-      label: `${ctxPop.city ?? ctxPop.code} · Citrix`,
+      label: `${ctxCity} · Citrix`,
+      shortLabel: `${ctxCity.split(",")[0]} · ${ctxPop.cloudVendor ?? "Citrix"}`,
       sub: `${ctxPop.cloudVendor ?? "Cloud"} ${ctxPop.region ?? ctxPop.code}${ctxPop.latencyMs ? ` · ${ctxPop.latencyMs} ms` : ""}`,
-      color: "#3b82f6",
+      color: "#38bdf8",
       kind: "citrix",
     };
     nodes.push(ctxNode);
@@ -131,9 +194,8 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
         routeGroup: "citrix",
         from: userNode,
         to: ctxNode,
-        color: "#3b82f6",
-        glow: "rgba(59, 130, 246, 0.48)",
-        altitude: 0.17,
+        color: "#38bdf8",
+        glow: "rgba(56, 189, 248, 0.55)",
       });
     }
   }
@@ -146,12 +208,13 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
       lat: hostPop.latitude,
       lon: hostPop.longitude,
       label: `${hostPop.code} · Cloud PC / VDA`,
+      shortLabel: `${hostPop.code} · Host`,
       sub: `${hostPop.label} (3rd Hop)`,
       color: "#f59e0b",
       kind: "host",
     };
     nodes.push(hostNode);
-    const anchor = w365Node ?? ctxNode ?? userNode;
+    const anchor = w365GwNode ?? w365Node ?? ctxNode ?? userNode;
     if (anchor) {
       arcs.push({
         id: "arc-host",
@@ -159,8 +222,7 @@ export function buildGlobeSceneData(report: ScanReport | null): GlobeSceneData {
         from: anchor,
         to: hostNode,
         color: "#f59e0b",
-        glow: "rgba(245, 158, 11, 0.48)",
-        altitude: 0.21,
+        glow: "rgba(245, 158, 11, 0.55)",
       });
     }
   }
@@ -246,6 +308,7 @@ export function renderPopGlobePanel(
   analysis: AnalysisResult | null,
   routeFilter: GlobeRouteFilter,
   activeFocusNode: string | null,
+  projectionMode: MapProjectionMode = "globe",
 ): string {
   const pops = report?.popRouting ?? null;
   const conf = confidenceLabel(report);
@@ -330,6 +393,9 @@ export function renderPopGlobePanel(
           <canvas id="globe-canvas"></canvas>
 
           <div class="globe-zoom-controls" aria-label="Globe camera controls">
+            <button type="button" class="zoom-btn zoom-mode-btn mono" id="btn-globe-mode" title="Switch between 3D Globe and 2D Flat Map" aria-label="Toggle 3D Globe or 2D Map">
+              ${projectionMode === "globe" ? "2D" : "3D"}
+            </button>
             <button type="button" class="zoom-btn" id="btn-globe-zoom-in" title="Zoom in" aria-label="Zoom in">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
@@ -341,17 +407,17 @@ export function renderPopGlobePanel(
             </button>
           </div>
 
-          <div class="globe-tooltip" id="globe-tooltip" style="opacity:0;">
+          <div class="globe-hud" id="globe-hud" style="opacity:0;">
             <div class="globe-tooltip-title">
-              <span class="legend-dot" id="globe-tooltip-dot" style="background:#10b981;"></span>
-              <span id="globe-tooltip-title"></span>
+              <span class="legend-dot" id="globe-hud-dot" style="background:#10b981;"></span>
+              <span id="globe-hud-title"></span>
             </div>
-            <div class="globe-tooltip-sub" id="globe-tooltip-sub"></div>
+            <div class="globe-tooltip-sub" id="globe-hud-sub"></div>
           </div>
 
           <div class="globe-legend">
             <span class="legend-item"><span class="legend-dot" style="background:#10b981;"></span>W365 / Azure</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#3b82f6;"></span>Citrix Gateway</span>
+            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8;"></span>Citrix Gateway</span>
             ${
               hostPop
                 ? `<span class="legend-item"><span class="legend-dot" style="background:#f59e0b;"></span>Cloud PC / VDA</span>`

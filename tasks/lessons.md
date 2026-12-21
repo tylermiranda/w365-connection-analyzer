@@ -5,6 +5,11 @@
 - **Rule**: NEVER ask the user to paste signing secrets, API keys, tokens, or passwords into plain chat messages.
 - **Correct approach**: Use a secure out-of-band path — e.g., a native masked secret prompt if supported by the harness, direct `wrangler secret put` in a local terminal, Cloudflare Dashboard Secrets UI, or piping directly from 1Password (`op`) / Tower Memory Vault into the target CLI without printing or logging the secret.
 
+## 2026-12-21 — Never Hand-Code Coarse Polygons for Geographic Maps or Float Tooltips Over Pins
+- **Mistake**: Shipped a 3D globe using a tiny hand-coded ~35-vertex continent polygon list with no country/state borders, no Great Lakes, and an unguarded floating tooltip that overlapped adjacent city labels and arcs.
+- **Rule**: Never approximate world geography with coarse hand-drawn polygons. Always use real Natural Earth TopoJSON (`world-atlas` + `us-atlas`) with `d3-geo` (or a full vector map engine) so coastlines, lakes, country borders, and US states are crisp at regional zoom.
+- **Correct approach**: Bundle real Natural Earth TopoJSON geometry, render 3D ground-projected arc shadows + comet trails, format city labels concisely without arbitrary slicing, run screen-space label collision avoidance, and dock the active node inspector HUD cleanly in a viewport corner so it never obscures routes or pins.
+
 ## 2026-12-21 — PowerShell `?` Variable-Name Bleed & `SilentlyContinue` Swallowing `try/catch`
 - **Mistake**: In `public/scripts/w365check.ps1`, wrote `"https://.../api/sessions/$Session?slot=$slot"` and called `Invoke-RestMethod` inside `try/catch` without `-ErrorAction Stop` while `$ErrorActionPreference = "SilentlyContinue"` was set globally.
 - **Root cause**:

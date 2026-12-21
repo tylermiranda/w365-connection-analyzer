@@ -345,8 +345,8 @@ describe("PoP merge precedence, 3-hop host routing, redaction & UI rendering", (
     expect(merged.popRouting?.hostCloudRegion?.distanceKm).toBeGreaterThan(1000);
 
     const scene = buildGlobeSceneData(merged);
-    expect(scene.nodes.map((n) => n.id)).toEqual(["user", "w365", "citrix", "host"]);
-    expect(scene.arcs.length).toBe(3);
+    expect(scene.nodes.map((n) => n.id)).toEqual(["user", "w365", "w365-gw", "citrix", "host"]);
+    expect(scene.arcs.length).toBe(4);
   });
 
   it("redacts PoP resolved IPs and coarsens user coordinates when redact=true", () => {

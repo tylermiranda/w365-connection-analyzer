@@ -61,7 +61,7 @@ import {
 } from "./ui/deep-scan-modal";
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
 import { renderAllClearBanner, renderDeepScanScorecard } from "./ui/deep-scan-panel";
-import { GlobeController } from "./ui/globe-canvas";
+import { GlobeController, type MapProjectionMode } from "./ui/globe-canvas";
 import {
   buildGlobeSceneData,
   renderPopGlobePanel,
@@ -108,6 +108,7 @@ interface AppState {
   deepScanJustMerged: boolean;
   globeRouteFilter: GlobeRouteFilter;
   globeFocusNode: string | null;
+  globeProjection: MapProjectionMode;
   scanStages: ScanStageItem[];
   turnstileSiteKey: string;
   companion: CompanionUiState;
@@ -140,6 +141,7 @@ const state: AppState = {
   deepScanJustMerged: false,
   globeRouteFilter: "all",
   globeFocusNode: null,
+  globeProjection: "globe",
   scanStages: [],
   turnstileSiteKey: "",
   companion: {
@@ -1235,7 +1237,7 @@ function render() {
 
       ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning)}
 
-      ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode)}
+      ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode, state.globeProjection)}
 
       ${renderVdiExperiencePredictor(state.report, state.analysis)}
 
@@ -1350,6 +1352,7 @@ function render() {
   const globeViewport = document.getElementById("globe-viewport");
   if (globeViewport) {
     globeController.mount(globeViewport);
+    globeController.setProjectionMode(state.globeProjection);
     globeController.updateScene(buildGlobeSceneData(state.report));
     globeController.setRouteFilter(state.globeRouteFilter);
     if (state.globeFocusNode) {
@@ -1489,6 +1492,12 @@ function wireEvents() {
   });
 
   // 3D Globe controls, route filters, PoP card focus & Waterfall jump
+  document.getElementById("btn-globe-mode")?.addEventListener("click", () => {
+    state.globeProjection = state.globeProjection === "globe" ? "flat" : "globe";
+    globeController.setProjectionMode(state.globeProjection);
+    const btn = document.getElementById("btn-globe-mode");
+    if (btn) btn.textContent = state.globeProjection === "globe" ? "2D" : "3D";
+  });
   document.getElementById("btn-globe-zoom-in")?.addEventListener("click", () => {
     globeController.zoomBy(0.28);
   });
