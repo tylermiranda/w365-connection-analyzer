@@ -1337,7 +1337,7 @@ Write-Host "Saved local report: $outFile" -ForegroundColor Cyan
 $slot = if ($HostMode) { "host" } else { "client" }
 $hasSessionCreds = (-not [string]::IsNullOrWhiteSpace($Session)) -and (-not [string]::IsNullOrWhiteSpace($Token))
 $manualSessionUrl = if ($hasSessionCreds -and ($Session -match '^[a-fA-F0-9]{16,64}$')) {
-  "https://w365check.tylermiranda.com/#upload=$Session&token=$Token&slot=$slot"
+  "https://w365check.tylermiranda.com/#upload=${Session}&token=${Token}&slot=${slot}"
 } else {
   $null
 }
@@ -1360,14 +1360,15 @@ if (-not $NoUpload -and $hasSessionCreds) {
     Write-Host "Auto-upload skipped: -ApiBase must be https://w365check.tylermiranda.com." -ForegroundColor Red
     exit 1
   }
-  $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/$Session?slot=$slot"
+  $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/${Session}?slot=${slot}"
   Write-Host "Uploading ephemeral $slot results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
   try {
-    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15
-    if ($resp.ok) {
+    $resp = Invoke-RestMethod -Uri $uploadUrl -Method Put -Body $json -ContentType "application/json; charset=utf-8" -Headers @{ "X-Write-Token" = $Token } -MaximumRedirection 0 -TimeoutSec 15 -ErrorAction Stop
+    if ($resp -and $resp.ok) {
       Write-Host "Uploaded ($slot)! Check your open browser tab to view the merged report." -ForegroundColor Green
       exit 0
     }
+    throw "Upload endpoint returned an unexpected response."
   } catch {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host "Corporate firewalls or proxies may block PowerShell uploads to w365check.tylermiranda.com." -ForegroundColor Yellow

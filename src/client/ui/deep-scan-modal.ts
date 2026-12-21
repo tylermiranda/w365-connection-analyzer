@@ -131,38 +131,187 @@ export function renderDeepScanDialogInner(
     companion.selectedPlugins,
   );
 
-  const pillText = isHost
-    ? clientMerged
-      ? `Local Device Merged${companion.clientCheckCount ? ` (${companion.clientCheckCount} checks)` : ""} · Optional Step 2`
-      : "Cloud PC / VDA Host Check (-HostMode)"
-    : "Browser Scan Complete";
+  const step1StateCls = !isHost ? "active" : clientMerged ? "done" : "";
+  const step2StateCls = isHost ? "active" : hostMerged ? "done" : "";
 
-  const headingText = isHost
-    ? clientMerged
-      ? "Want end-to-end results? Check your Cloud PC / VDA"
-      : "Run the Cloud PC / VDA Host Check"
-    : "Want more detail? Run the Deep Scan";
+  const step1Badge = clientMerged ? "&#10003;" : "1";
+  const step2Badge = hostMerged ? "&#10003;" : "2";
+  const step1Sub = clientMerged
+    ? `Completed (${companion.clientCheckCount ?? 0} checks)`
+    : "Your local PC or Mac";
+  const step2Sub = hostMerged
+    ? `Completed (${companion.hostCheckCount ?? 0} checks)`
+    : "Optional · inside your VDI";
 
-  const leadCopy = isHost
-    ? `Run this read-only -HostMode check inside your Windows 365 Cloud PC or Citrix VDA using the same 15-minute token. It runs only your selected ${profileLabel} host checks and VDI plugins, merging host-side TLS, UDP 3478/443, VDA/Shortpath config, and virtual channel checks without overwriting your local device results.`
-    : "Your browser scan is done, but browsers block raw UDP sockets, TLS certificate inspection, and local app checks. The optional deep scan unlocks W365 Shortpath (UDP 3478), Citrix EDT (UDP 443), SSL/Zscaler inspection detection, Path MTU, gateway latency, and installed VDI client & plugin versions.";
+  const stepperHtml = `
+    <nav class="deep-scan-stepper" aria-label="Deep scan steps">
+      <button type="button" class="stepper-step ${step1StateCls}" data-deep-scan-step="client" aria-current="${!isHost ? "step" : "false"}">
+        <span class="stepper-num${clientMerged ? " done" : ""}">${step1Badge}</span>
+        <span class="stepper-text">
+          <span class="stepper-title">1. Run on Client Device</span>
+          <span class="stepper-sub">${escapeHtml(step1Sub)}</span>
+        </span>
+      </button>
+      <span class="stepper-connector${clientMerged ? " done" : ""}" aria-hidden="true">&rarr;</span>
+      <button type="button" class="stepper-step ${step2StateCls}" data-deep-scan-step="host" aria-current="${isHost ? "step" : "false"}">
+        <span class="stepper-num${hostMerged ? " done" : ""}">${step2Badge}</span>
+        <span class="stepper-text">
+          <span class="stepper-title">2. Run on Cloud PC / VDA</span>
+          <span class="stepper-sub">${escapeHtml(step2Sub)}</span>
+        </span>
+      </button>
+    </nav>
+  `;
 
   const closeCta = clientMerged || hostMerged || isHost ? "Done — View Results" : "View Browser Results";
+
+  const manualCalloutHtml = `
+    <div class="corp-upload-callout" aria-label="Corporate firewall and manual upload notice">
+      <div class="corp-upload-head">
+        <strong>Corporate firewall or proxy blocking auto-upload?</strong>
+      </div>
+      <p class="corp-upload-copy">
+        Many corporate networks, Zscaler rules, and Cloud PC / VDA egress policies block <code class="mono">w365check.tylermiranda.com</code> from PowerShell. If auto-upload fails, the script prints a direct <strong>browser upload URL</strong> linked to this exact session (or you can run offline and import manually):
+      </p>
+      <details class="deep-scan-manual">
+        <summary>Show step-by-step manual download &amp; offline JSON import walkthrough</summary>
+        <div class="deep-scan-manual-body">
+          <ol class="manual-steps-list">
+            <li>
+              <strong>Download the script &amp; move it to your ${isHost ? "Cloud PC / VDA" : "PC"}:</strong>
+              Copy the file over via clipboard, OneDrive, or a redirected drive if this site is blocked on the target machine.
+              <div style="margin-top:6px;">
+                <a class="btn btn-secondary btn-sm" href="${scriptPath}" download="${fileName}">Download ${fileName}</a>
+              </div>
+            </li>
+            <li>
+              <strong>Run offline with <code class="mono">${offlineFlag}</code>:</strong>
+              This skips the web upload and saves <code class="mono">${outFileName}</code> in your current folder.
+              <div class="cmd-box" style="margin:6px 0 0;">
+                <code class="cmd-code" id="deep-scan-offline-cmd-text">${escapeHtml(offlineCmd)}</code>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-copy-offline">
+                  ${promptState.copiedTarget === "offline" ? "Copied!" : "Copy Offline"}
+                </button>
+              </div>
+            </li>
+            <li>
+              <strong>Copy <code class="mono">${outFileName}</code> back here &amp; import it:</strong>
+              It merges cleanly into this exact session without overwriting your other results.
+              <div style="margin-top:6px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-import" data-trigger-import>Import JSON File</button>
+              </div>
+            </li>
+          </ol>
+          <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
+            <div style="font-size:11.5px; font-weight:600; color:var(--ink); margin-bottom:4px;">Or if auto-upload is allowed and you just want to review the downloaded file first:</div>
+            <div class="cmd-box" style="margin-bottom:0;">
+              <code class="cmd-code" id="deep-scan-manual-cmd-text">${escapeHtml(manualCmd)}</code>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-copy-manual">
+                ${promptState.copiedTarget === "manual" ? "Copied!" : "Copy"}
+              </button>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  `;
+
+  if (isHost) {
+    return `
+      <div class="deep-scan-head">
+        <div>
+          <span class="deep-scan-pill deep-scan-pill-step2">
+            <span class="status-dot pass"></span>
+            Step 2 of 2 &middot; Inside Your Cloud PC / VDA
+          </span>
+          <h3 id="deep-scan-title" class="deep-scan-title">Now run this on your Cloud PC / VDA</h3>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-close-deep-scan" aria-label="Close">Close</button>
+      </div>
+
+      ${stepperHtml}
+
+      ${
+        clientMerged
+          ? `<div class="step-complete-banner">
+              <span class="status-dot pass"></span>
+              <span><strong>Step 1 complete!</strong> Merged ${companion.clientCheckCount ?? 0} client device checks. Next, connect to your Cloud PC or Citrix VDA and run Step 2 below—or click <strong>Done — View Results</strong> if you only need client checks.</span>
+            </div>`
+          : ""
+      }
+
+      <div class="step2-hero-card">
+        <div class="step2-hero-head">
+          <strong>Paste this into PowerShell <em>inside</em> your Cloud PC or Citrix VDA</strong>
+          <span class="step2-profile-badge">${escapeHtml(profileLabel)} &middot; -HostMode</span>
+        </div>
+        <p class="step2-hero-sub">
+          Reuses your exact same 15-minute session token to test host-side TLS inspection, outbound UDP 3478/443, Citrix VDA / Rendezvous v2 / RDP Shortpath policies, and host VDI plugins—without overwriting your Step 1 client results.
+        </p>
+
+        <div class="cmd-box" style="margin-bottom:8px;">
+          <code class="cmd-code" id="deep-scan-cmd-text">${escapeHtml(oneLiner)}</code>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-copy">
+            ${promptState.copiedTarget === "one-liner" ? "Copied!" : "Copy Cloud PC Command"}
+          </button>
+        </div>
+
+        ${
+          companion.polling
+            ? `<div class="session-banner" style="margin-top:0; margin-bottom:10px;">
+                <span class="status-dot running"></span>
+                <span>Listening for Cloud PC / VDA host upload on the same 15-min token. This window will close automatically once host results merge.</span>
+              </div>`
+            : ""
+        }
+
+        <div class="deep-scan-inspect-row" style="padding-top:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-toggle-source" aria-expanded="${promptState.showSource ? "true" : "false"}">
+            ${promptState.showSource ? `Hide exact script (${fileName})` : `Show exact script (${fileName})`}
+          </button>
+          <div class="deep-scan-inspect-meta">
+            <span class="sha-badge" title="SHA-256: ${escapeHtml(hash)}">SHA-256 ${escapeHtml(hash.slice(0, 8))}</span>
+            <a href="${escapeHtml(githubScriptUrl)}" target="_blank" rel="noopener noreferrer" class="deep-scan-gh-link">View on GitHub &rarr;</a>
+          </div>
+        </div>
+
+        ${
+          promptState.showSource
+            ? `<div class="deep-scan-source-wrap">
+                <div class="deep-scan-source-meta mono">
+                  Exact file that runs: ${escapeHtml(scriptPath)} &middot; SHA-256: ${escapeHtml(hash)}
+                </div>
+                <pre class="script-preview deep-scan-script-preview">${escapeHtml(companion.sourceCode ?? "Loading static script source...")}</pre>
+              </div>`
+            : ""
+        }
+      </div>
+
+      ${manualCalloutHtml}
+
+      <div class="deep-scan-footer">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-deep-scan-back-client">&larr; Back to Step 1 (Client Device)</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-later">${escapeHtml(closeCta)}</button>
+      </div>
+    `;
+  }
 
   return `
     <div class="deep-scan-head">
       <div>
         <span class="deep-scan-pill">
           <span class="status-dot pass"></span>
-          ${escapeHtml(pillText)}
+          Browser Scan Complete &middot; Step 1 of 2
         </span>
-        <h3 id="deep-scan-title" class="deep-scan-title">${escapeHtml(headingText)}</h3>
+        <h3 id="deep-scan-title" class="deep-scan-title">Want more detail? Run the Deep Scan</h3>
       </div>
       <button type="button" class="btn btn-ghost btn-sm" id="btn-close-deep-scan" aria-label="Close">Close</button>
     </div>
 
+    ${stepperHtml}
+
     <p class="deep-scan-lead">
-      ${escapeHtml(leadCopy)}
+      Your browser scan is done, but browsers block raw UDP sockets, TLS certificate inspection, and local app checks. Run Step 1 on your local computer first, then optionally run Step 2 inside your Cloud PC / VDA with the same token.
     </p>
 
     <div class="deep-scan-trust" aria-label="Script transparency and safety disclaimer">
@@ -171,27 +320,16 @@ export function renderDeepScanDialogInner(
           <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
           <path d="m9 12 2 2 4-4"/>
         </svg>
-        <strong>${isHost ? "Read-only host check — safe to inspect before running." : "We get it: running a script on your computer isn't ideal."}</strong>
+        <strong>We get it: running a script on your computer isn't ideal.</strong>
       </div>
       <p class="deep-scan-trust-copy">
-        ${
-          isHost
-            ? "This runs the exact same open-source, SHA-256-verified script in -HostMode so your IT team only has one file to review. Here is what it checks inside the Cloud PC / VDA:"
-            : "We are not doing anything nefarious here. Because web browsers intentionally sandbox low-level network and app checks, a small read-only script is the only way to test them. Here is exactly what the script does, and you can inspect every line before running anything:"
-        }
+        We are not doing anything nefarious here. Because web browsers intentionally sandbox low-level network and app checks, a small read-only script is the only way to test them. Here is exactly what the script does, and you can inspect every line before running anything:
       </p>
       <ul class="deep-scan-facts">
-        ${
-          isHost
-            ? `<li><strong>Profile-gated host probes:</strong> Tests only ${escapeHtml(profileLabel)} outbound TLS (SSL inspection check), UDP 3478 Shortpath / UDP 443 Citrix EDT, and host Path MTU.</li>
-               <li><strong>VDA &amp; host plugin readiness:</strong> Reads Citrix VDA version, Rendezvous v2, RDP Shortpath policies, and host Zoom / Teams SlimCore / Webex / RemoteDX &amp; Virtual Channel Allow List entries.</li>
-               <li><strong>Zero local overwrite:</strong> Never collects passwords, OS usernames, or Wi-Fi SSIDs, and never overwrites your local device metrics.</li>
-               <li><strong>Auto-upload or offline JSON:</strong> Saves <code class="mono">${outFileName}</code> locally and uploads to this tab—or run with <code class="mono">${offlineFlag}</code> and import manually if blocked.</li>`
-            : `<li><strong>Read-only network probes:</strong> Tests UDP 3478 &amp; 443, checks TLS certificate issuers for SSL inspection, and measures Path MTU and local gateway latency.</li>
-               <li><strong>Local VDI version checks:</strong> Reads installed versions of Windows App, Citrix Workspace, and your selected VDI plugins without modifying anything.</li>
-               <li><strong>No admin, no credentials, no installs:</strong> Runs as a standard user and never reads passwords, OS usernames, or Wi-Fi SSID names.</li>
-               <li><strong>Optional live merge:</strong> Saves <code class="mono">${outFileName}</code> locally and sends it back to this browser tab (or pass <code class="mono">${offlineFlag}</code> to keep it offline and import manually).</li>`
-        }
+        <li><strong>Read-only network probes:</strong> Tests UDP 3478 &amp; 443, checks TLS certificate issuers for SSL inspection, and measures Path MTU and local gateway latency.</li>
+        <li><strong>Local VDI version checks:</strong> Reads installed versions of Windows App, Citrix Workspace, and your selected VDI plugins without modifying anything.</li>
+        <li><strong>No admin, no credentials, no installs:</strong> Runs as a standard user and never reads passwords, OS usernames, or Wi-Fi SSID names.</li>
+        <li><strong>Optional live merge:</strong> Saves <code class="mono">${outFileName}</code> locally and sends it back to this browser tab (or pass <code class="mono">${offlineFlag}</code> to keep it offline and import manually).</li>
       </ul>
 
       <div class="deep-scan-inspect-row">
@@ -218,10 +356,9 @@ export function renderDeepScanDialogInner(
 
     <div class="deep-scan-run">
       <div class="deep-scan-run-top">
-        <div class="underline-tabs deep-scan-os-tabs" role="tablist" aria-label="Script target">
+        <div class="underline-tabs deep-scan-os-tabs" role="tablist" aria-label="Client device operating system">
           <button type="button" role="tab" aria-selected="${isWindows ? "true" : "false"}" data-deep-scan-os="windows" class="${isWindows ? "active" : ""}">Windows .ps1</button>
           <button type="button" role="tab" aria-selected="${isMac ? "true" : "false"}" data-deep-scan-os="macos" class="${isMac ? "active" : ""}">macOS .sh</button>
-          <button type="button" role="tab" aria-selected="${isHost ? "true" : "false"}" data-deep-scan-os="host" class="${isHost ? "active" : ""}">Cloud PC / VDA</button>
         </div>
         <span class="deep-scan-run-hint">
           Paste into ${shellName}${companion.session ? " (15-min live token included)" : ""}
@@ -237,70 +374,19 @@ export function renderDeepScanDialogInner(
 
       <p class="deep-scan-token-note">
         <strong>What are <code class="mono">${sessionFlag}</code> &amp; <code class="mono">${tokenFlag}</code>?</strong>
-        <code class="mono">${sessionFlag}</code> is a random temporary mailbox ID for this browser tab, and <code class="mono">${tokenFlag}</code> is a one-time write key so only your script can post results to it. Neither identifies you or your device; each payload is scrubbed immediately on merge, and the same 15-minute token stays active so you can run both your local device and <strong>Cloud PC / VDA</strong> checks in one session.
+        <code class="mono">${sessionFlag}</code> is a random temporary mailbox ID for this browser tab, and <code class="mono">${tokenFlag}</code> is a one-time write key so only your script can post results to it. Neither identifies you or your device; each payload is scrubbed immediately on merge, and the same 15-minute token carries into Step 2 for your <strong>Cloud PC / VDA</strong>.
       </p>
 
       ${
         companion.polling
           ? `<div class="session-banner" style="margin-top:0; margin-bottom:10px;">
               <span class="status-dot running"></span>
-              <span>${
-                isHost
-                  ? "Listening for Cloud PC / VDA host upload on the same 15-min token. Results will merge automatically."
-                  : "Listening for script upload. Local results merge live and keep this window open if you want to check your Cloud PC / VDA next."
-              }</span>
+              <span>Listening for client script upload. Once merged, this dialog advances to Step 2 (Cloud PC / VDA).</span>
             </div>`
           : ""
       }
 
-      <div class="corp-upload-callout" aria-label="Corporate firewall and manual upload notice">
-        <div class="corp-upload-head">
-          <strong>Corporate firewall or proxy blocking auto-upload?</strong>
-        </div>
-        <p class="corp-upload-copy">
-          Many corporate networks, Zscaler rules, and Cloud PC / VDA egress policies block <code class="mono">w365check.tylermiranda.com</code> from PowerShell, which can prevent auto-upload from completing. When blocked, the script prints a direct <strong>browser upload URL</strong> linked to this exact session (so any browser with access can upload your JSON straight back into this tab), or you can run offline and import manually:
-        </p>
-        <details class="deep-scan-manual">
-          <summary>Show step-by-step manual download &amp; offline JSON import walkthrough</summary>
-          <div class="deep-scan-manual-body">
-            <ol class="manual-steps-list">
-              <li>
-                <strong>Download the script &amp; move it to your ${isHost ? "Cloud PC / VDA" : "PC"}:</strong>
-                Copy the file over via clipboard, OneDrive, or a redirected drive if this site is blocked on the target machine.
-                <div style="margin-top:6px;">
-                  <a class="btn btn-secondary btn-sm" href="${scriptPath}" download="${fileName}">Download ${fileName}</a>
-                </div>
-              </li>
-              <li>
-                <strong>Run offline with <code class="mono">${offlineFlag}</code>:</strong>
-                This skips the web upload and saves <code class="mono">${outFileName}</code> in your current folder.
-                <div class="cmd-box" style="margin:6px 0 0;">
-                  <code class="cmd-code" id="deep-scan-offline-cmd-text">${escapeHtml(offlineCmd)}</code>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-copy-offline">
-                    ${promptState.copiedTarget === "offline" ? "Copied!" : "Copy Offline"}
-                  </button>
-                </div>
-              </li>
-              <li>
-                <strong>Copy <code class="mono">${outFileName}</code> back here &amp; import it:</strong>
-                It merges cleanly into this exact session without overwriting your other results.
-                <div style="margin-top:6px;">
-                  <button type="button" class="btn btn-primary btn-sm" id="btn-deep-scan-import" data-trigger-import>Import JSON File</button>
-                </div>
-              </li>
-            </ol>
-            <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
-              <div style="font-size:11.5px; font-weight:600; color:var(--ink); margin-bottom:4px;">Or if auto-upload is allowed and you just want to review the downloaded file first:</div>
-              <div class="cmd-box" style="margin-bottom:0;">
-                <code class="cmd-code" id="deep-scan-manual-cmd-text">${escapeHtml(manualCmd)}</code>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-copy-manual">
-                  ${promptState.copiedTarget === "manual" ? "Copied!" : "Copy"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </details>
-      </div>
+      ${manualCalloutHtml}
     </div>
 
     <div class="deep-scan-footer">
@@ -309,11 +395,7 @@ export function renderDeepScanDialogInner(
         <span>Don't ask again after browser scans</span>
       </label>
       <div style="display:flex; gap:8px; align-items:center;">
-        ${
-          !isHost
-            ? `<button type="button" class="btn btn-ghost btn-sm" id="btn-deep-scan-switch-host">Cloud PC / VDA Check &rarr;</button>`
-            : ""
-        }
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-deep-scan-switch-host">Skip to Step 2: Cloud PC / VDA &rarr;</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-deep-scan-later">${escapeHtml(closeCta)}</button>
       </div>
     </div>

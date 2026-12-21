@@ -1095,13 +1095,40 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     const ps1 = readFileSync(resolve(process.cwd(), "public/scripts/w365check.ps1"), "utf8");
     expect(ps1).toContain("if (-not $HostMode)");
     expect(ps1).toContain('$slot = if ($HostMode) { "host" } else { "client" }');
-    expect(ps1).toContain("/api/sessions/$Session?slot=$slot");
+    expect(ps1).toContain("/api/sessions/${Session}?slot=${slot}");
     expect(ps1).toContain("C-W365-SHORTPATH-UDP");
     expect(ps1).toContain("C-CTX-EDT-UDP443");
     expect(ps1).toContain("C-CTX-VDA-CONFIG");
     expect(ps1).toContain("C-W365-HOST-CONFIG");
     expect(ps1).toContain("w365check-host-results.json");
-    expect(ps1).toContain("https://w365check.tylermiranda.com/#upload=$Session&token=$Token&slot=$slot");
+  });
+
+  it("correctly interpolates uploadUrl and manualSessionUrl in PowerShell without ?-variable bleed and uses -ErrorAction Stop", () => {
+    const ps1 = readFileSync(resolve(process.cwd(), "public/scripts/w365check.ps1"), "utf8");
+    const uploadLine = ps1.split(/\r?\n/).find((l) => l.includes("$uploadUrl ="));
+    const manualLine = ps1.split(/\r?\n/).find((l) => l.includes("https://w365check.tylermiranda.com/#upload="));
+    const irmLine = ps1.split(/\r?\n/).find((l) => l.includes("Invoke-RestMethod -Uri $uploadUrl"));
+
+    expect(uploadLine).toBeTruthy();
+    expect(manualLine).toBeTruthy();
+    expect(irmLine).toContain("-ErrorAction Stop");
+
+    const evalScript = `
+      $Session = "0123456789abcdef01234567"
+      $Token = "tok_abcdefghijklmnopqrstuv"
+      $slot = "host"
+      ${uploadLine}
+      $manualUrl = ${manualLine!.trim()}
+      Write-Output "UPLOAD=$uploadUrl"
+      Write-Output "MANUAL=$manualUrl"
+    `;
+    const out = execFileSync("pwsh", ["-NoProfile", "-Command", evalScript], { encoding: "utf8" });
+    expect(out).toContain(
+      "UPLOAD=https://w365check.tylermiranda.com/api/sessions/0123456789abcdef01234567?slot=host",
+    );
+    expect(out).toContain(
+      "MANUAL=https://w365check.tylermiranda.com/#upload=0123456789abcdef01234567&token=tok_abcdefghijklmnopqrstuv&slot=host",
+    );
   });
 
   it("parses #upload= fragment links and renders the manual session upload modal", () => {

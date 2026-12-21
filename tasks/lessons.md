@@ -4,3 +4,10 @@
 - **Mistake**: Asked Tyler to paste an OpenBot webhook signing secret (`whsec_...`) directly into the chat prompt.
 - **Rule**: NEVER ask the user to paste signing secrets, API keys, tokens, or passwords into plain chat messages.
 - **Correct approach**: Use a secure out-of-band path — e.g., a native masked secret prompt if supported by the harness, direct `wrangler secret put` in a local terminal, Cloudflare Dashboard Secrets UI, or piping directly from 1Password (`op`) / Tower Memory Vault into the target CLI without printing or logging the secret.
+
+## 2026-12-21 — PowerShell `?` Variable-Name Bleed & `SilentlyContinue` Swallowing `try/catch`
+- **Mistake**: In `public/scripts/w365check.ps1`, wrote `"https://.../api/sessions/$Session?slot=$slot"` and called `Invoke-RestMethod` inside `try/catch` without `-ErrorAction Stop` while `$ErrorActionPreference = "SilentlyContinue"` was set globally.
+- **Root cause**:
+  1. In PowerShell, `?` is a valid character inside variable names, so `$Session?slot` parsed as a single undefined variable (`$null`), producing `/api/sessions/=host`.
+  2. `Invoke-RestMethod` emits a non-terminating error; with `$ErrorActionPreference = "SilentlyContinue"`, `try/catch` silently skipped the `catch` block and hid both the HTTP error and the fallback `#upload=` URL.
+- **Rule**: Always brace variables in PowerShell double-quoted URLs (`${Session}?slot=${slot}`), always pass `-ErrorAction Stop` on cmdlets inside `try/catch` when `$ErrorActionPreference` is `"SilentlyContinue"`, and test URL interpolation with actual `pwsh` execution.

@@ -195,12 +195,12 @@ describe("Deep Scan Prompt Rendering", () => {
       "",
     );
 
-    expect(html).toContain("Listening for script upload");
+    expect(html).toContain("Listening for client script upload");
     expect(html).toContain("Copied!");
     expect(html).toContain('id="deep-scan-dont-ask" checked');
   });
 
-  it("renders Cloud PC / VDA (-HostMode) in-place inside the modal with corporate firewall manual import walkthrough", () => {
+  it("renders Cloud PC / VDA (-HostMode) Step 2 in the 2-step stepper with corporate firewall manual import walkthrough", () => {
     const html = renderDeepScanDialogInner(
       makePrompt(),
       makeCompanion({ osTab: "host", clientMerged: true, clientCheckCount: 14 }),
@@ -208,15 +208,19 @@ describe("Deep Scan Prompt Rendering", () => {
       "",
       "",
     );
-    expect(html).toContain("Local Device Merged (14 checks)");
-    expect(html).toContain("Want end-to-end results? Check your Cloud PC / VDA");
+    expect(html).toContain("1. Run on Client Device");
+    expect(html).toContain("2. Run on Cloud PC / VDA");
+    expect(html).toContain("Completed (14 checks)");
+    expect(html).toContain("Step 1 complete!");
+    expect(html).toContain("Now run this on your Cloud PC / VDA");
     expect(html).toContain("-HostMode -Profile Citrix");
+    expect(html).toContain("Copy Cloud PC Command");
     expect(html).toContain("Show exact script (w365check.ps1)");
-    expect(html).toContain("Paste into PowerShell inside your Cloud PC / VDA");
     expect(html).toContain("Corporate firewall or proxy blocking auto-upload?");
     expect(html).toContain("w365check-host-results.json");
     expect(html).toContain("-NoUpload");
     expect(html).toContain('id="btn-deep-scan-import"');
+    expect(html).toContain("Back to Step 1 (Client Device)");
     expect(html).toContain("Done — View Results");
   });
 });

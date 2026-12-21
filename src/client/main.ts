@@ -179,6 +179,8 @@ let toastTimer: number | null = null;
 let deepScanCopiedTimer: number | null = null;
 let mergeHighlightTimer: number | null = null;
 let lastUploadedReportFallback: ScanReport | null = null;
+let lastLocalOsTab: "windows" | "macos" =
+  typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows";
 let clientErrorsSent = 0;
 const turnstileWidgets = new Map<string, string>();
 const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
@@ -608,7 +610,7 @@ function startSessionPolling(sessionId: string) {
             if (hasHostPayload) {
               closeDeepScanDialog();
             } else {
-              syncDeepScanDialog(false);
+              syncDeepScanDialog(false, { resetScroll: true });
             }
           }
         }
@@ -1318,7 +1320,7 @@ function wireEvents() {
           state.companion.osTab = "host";
           state.companion.sourceCode = null;
           state.deepScanPrompt.copiedTarget = null;
-          syncDeepScanDialog(false);
+          syncDeepScanDialog(false, { resetScroll: true });
         }
       }
       render();
@@ -1371,7 +1373,9 @@ function wireEvents() {
   // Companion script rail
   document.querySelectorAll<HTMLButtonElement>("[data-script-os]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.companion.osTab = btn.dataset.scriptOs as CompanionTab;
+      const nextTab = btn.dataset.scriptOs as CompanionTab;
+      if (nextTab === "windows" || nextTab === "macos") lastLocalOsTab = nextTab;
+      state.companion.osTab = nextTab;
       state.companion.sourceCode = null;
       if (state.companion.showSource || state.deepScanPrompt.showSource) {
         void loadStaticScriptSource();
@@ -1656,9 +1660,9 @@ function closeDeepScanDialog() {
   if (dlg?.open) dlg.close();
 }
 
-function syncDeepScanDialog(ensureOpen: boolean) {
+function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean }) {
   const dlg = getOrCreateDeepScanDialog();
-  const prevScrollTop = dlg.scrollTop;
+  const prevScrollTop = opts?.resetScroll ? 0 : dlg.scrollTop;
   const prevManualOpen = Boolean(
     dlg.querySelector<HTMLDetailsElement>(".deep-scan-manual")?.open,
   );
@@ -1699,33 +1703,42 @@ function syncDeepScanDialog(ensureOpen: boolean) {
     state.deepScanPrompt.dontAskAgain = (e.target as HTMLInputElement).checked;
   });
 
-  dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-os]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const nextOs = btn.dataset.deepScanOs as CompanionTab;
-      if (state.companion.osTab === nextOs) return;
-      state.companion.osTab = nextOs;
-      state.companion.sourceCode = null;
-      state.deepScanPrompt.copiedTarget = null;
-      if (state.deepScanPrompt.showSource || state.companion.showSource) {
-        void loadStaticScriptSource();
-      } else {
-        render();
-        syncDeepScanDialog(false);
-      }
-    });
-  });
-
-  dlg.querySelector("#btn-deep-scan-switch-host")?.addEventListener("click", () => {
-    state.companion.osTab = "host";
+  const switchModalTab = (nextTab: CompanionTab, resetScroll = false) => {
+    if (nextTab === "windows" || nextTab === "macos") lastLocalOsTab = nextTab;
+    if (state.companion.osTab === nextTab) return;
+    state.companion.osTab = nextTab;
     state.companion.sourceCode = null;
     state.deepScanPrompt.copiedTarget = null;
-    void ensureCompanionSession({ startPolling: true });
+    if (nextTab === "host") {
+      void ensureCompanionSession({ startPolling: true });
+    }
     if (state.deepScanPrompt.showSource || state.companion.showSource) {
       void loadStaticScriptSource();
     } else {
       render();
-      syncDeepScanDialog(false);
+      syncDeepScanDialog(false, { resetScroll });
     }
+  };
+
+  dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-os]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchModalTab(btn.dataset.deepScanOs as CompanionTab, false);
+    });
+  });
+
+  dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-step]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const step = btn.dataset.deepScanStep;
+      switchModalTab(step === "host" ? "host" : lastLocalOsTab, true);
+    });
+  });
+
+  dlg.querySelector("#btn-deep-scan-switch-host")?.addEventListener("click", () => {
+    switchModalTab("host", true);
+  });
+
+  dlg.querySelector("#btn-deep-scan-back-client")?.addEventListener("click", () => {
+    switchModalTab(lastLocalOsTab, true);
   });
 
   dlg.querySelector("#btn-deep-scan-import")?.addEventListener("click", () => {
