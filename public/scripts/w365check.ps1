@@ -1334,7 +1334,15 @@ try {
 Write-Host ""
 Write-Host "Saved local report: $outFile" -ForegroundColor Cyan
 
-if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [string]::IsNullOrWhiteSpace($Token)) {
+$slot = if ($HostMode) { "host" } else { "client" }
+$hasSessionCreds = (-not [string]::IsNullOrWhiteSpace($Session)) -and (-not [string]::IsNullOrWhiteSpace($Token))
+$manualSessionUrl = if ($hasSessionCreds -and ($Session -match '^[a-fA-F0-9]{16,64}$')) {
+  "https://w365check.tylermiranda.com/#upload=$Session&token=$Token&slot=$slot"
+} else {
+  $null
+}
+
+if (-not $NoUpload -and $hasSessionCreds) {
   if ($Session -notmatch '^[a-fA-F0-9]{16,64}$') {
     Write-Host "Auto-upload skipped: -Session must be 16 to 64 hexadecimal characters." -ForegroundColor Red
     exit 1
@@ -1352,7 +1360,6 @@ if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [s
     Write-Host "Auto-upload skipped: -ApiBase must be https://w365check.tylermiranda.com." -ForegroundColor Red
     exit 1
   }
-  $slot = if ($HostMode) { "host" } else { "client" }
   $uploadUrl = "https://w365check.tylermiranda.com/api/sessions/$Session?slot=$slot"
   Write-Host "Uploading ephemeral $slot results (15-min TTL) to $uploadUrl ..." -ForegroundColor Yellow
   try {
@@ -1363,9 +1370,21 @@ if (-not $NoUpload -and -not [string]::IsNullOrWhiteSpace($Session) -and -not [s
     }
   } catch {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
-    Write-Host "Corporate firewalls or proxies may block w365check.tylermiranda.com." -ForegroundColor Yellow
-    Write-Host "Manual upload: copy $outFile to the device running your browser tab and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor Yellow
+    Write-Host "Corporate firewalls or proxies may block PowerShell uploads to w365check.tylermiranda.com." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "Option 1 - Upload directly into your active scan session (with all browser checks):" -ForegroundColor Cyan
+    Write-Host "  Open this URL in any browser that can reach the site and drop/select $outFile :" -ForegroundColor White
+    Write-Host "  $manualSessionUrl" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Option 2 - Import locally into your open browser tab:" -ForegroundColor Cyan
+    Write-Host "  Copy $outFile to the device running your browser tab and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor White
   }
 } else {
-  Write-Host "Offline / standalone mode: copy $outFile to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com (or re-run with -Session and -Token)." -ForegroundColor Green
+  if ($manualSessionUrl) {
+    Write-Host "Offline mode (-NoUpload): open this URL in a browser to upload $outFile into your active scan session:" -ForegroundColor Cyan
+    Write-Host "  $manualSessionUrl" -ForegroundColor Green
+    Write-Host "Or copy $outFile to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com" -ForegroundColor Yellow
+  } else {
+    Write-Host "Offline / standalone mode: copy $outFile to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com (or re-run with -Session and -Token)." -ForegroundColor Green
+  }
 }

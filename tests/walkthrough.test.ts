@@ -31,11 +31,14 @@ function rect(left: number, top: number, width: number, height: number) {
 }
 
 describe("Walkthrough Gating & Persistence", () => {
-  it("auto-starts only on first visit without #zresults=", () => {
+  it("auto-starts only on first visit without #zresults= or #upload=", () => {
     const empty = makeMemoryStorage();
     expect(shouldAutoStartWalkthrough("", empty)).toBe(true);
     expect(shouldAutoStartWalkthrough("#diagnostics-ledger", empty)).toBe(true);
     expect(shouldAutoStartWalkthrough("#zresults=abc123", empty)).toBe(false);
+    expect(
+      shouldAutoStartWalkthrough("#upload=0123456789abcdef01234567&token=tok1234567890abcdef&slot=host", empty),
+    ).toBe(false);
   });
 
   it("skips auto-start once completed or dismissed", () => {

@@ -102,7 +102,7 @@ export function shouldAutoStartWalkthrough(
   hash: string,
   storage: Pick<Storage, "getItem"> | null | undefined,
 ): boolean {
-  if (hash.startsWith("#zresults=")) return false;
+  if (hash.startsWith("#zresults=") || hash.startsWith("#upload=")) return false;
   if (!storage) return false;
   try {
     const val = storage.getItem(WALKTHROUGH_STORAGE_KEY);

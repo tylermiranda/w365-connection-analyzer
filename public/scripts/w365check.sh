@@ -768,6 +768,7 @@ if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
     exit 1
   fi
   UPLOAD_URL="https://w365check.tylermiranda.com/api/sessions/${SESSION}?slot=client"
+  MANUAL_SESSION_URL="https://w365check.tylermiranda.com/#upload=${SESSION}&token=${TOKEN}&slot=client"
   echo "Uploading ephemeral results (15-min TTL) to ${UPLOAD_URL} ..."
   if curl -fsS --proto =https --globoff --max-redirs 0 -X PUT \
     -H "Content-Type: application/json; charset=utf-8" \
@@ -776,6 +777,12 @@ if [[ "$NO_UPLOAD" == "0" && -n "$SESSION" && -n "$TOKEN" ]]; then
     echo "Uploaded! Check your open browser tab to view the merged report."
   else
     echo "Auto-upload failed (corporate firewalls or proxies may block w365check.tylermiranda.com)." >&2
-    echo "Manual upload: copy ${OUT_FILE} to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com." >&2
+    echo "" >&2
+    echo "Option 1 - Upload directly into your active scan session (with all browser checks):" >&2
+    echo "  Open this URL in any browser and drop/select ${OUT_FILE}:" >&2
+    echo "  ${MANUAL_SESSION_URL}" >&2
+    echo "" >&2
+    echo "Option 2 - Import locally into your open browser tab:" >&2
+    echo "  Copy ${OUT_FILE} to your browser device and click 'Import JSON' at https://w365check.tylermiranda.com." >&2
   fi
 fi

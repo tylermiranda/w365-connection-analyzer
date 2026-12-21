@@ -27,6 +27,10 @@ import {
   renderDeepScanScorecard,
 } from "../src/client/ui/deep-scan-panel";
 import { renderVerdictAndSchematic } from "../src/client/ui/path-map";
+import {
+  parseSessionUploadHash,
+  renderSessionUploadDialogInner,
+} from "../src/client/ui/session-upload";
 import { buildAiScanSnapshot } from "../src/client/analysis/ai-snapshot";
 import { DOC_LINKS, REPO_URL } from "../src/client/config";
 import { validateCustomFqdn } from "../src/shared/fqdn";
@@ -1097,5 +1101,48 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(ps1).toContain("C-CTX-VDA-CONFIG");
     expect(ps1).toContain("C-W365-HOST-CONFIG");
     expect(ps1).toContain("w365check-host-results.json");
+    expect(ps1).toContain("https://w365check.tylermiranda.com/#upload=$Session&token=$Token&slot=$slot");
+  });
+
+  it("parses #upload= fragment links and renders the manual session upload modal", () => {
+    const parsed = parseSessionUploadHash(
+      "#upload=0123456789abcdef01234567&token=tok_abcdefghijklmnopqrstuv&slot=host",
+    );
+    expect(parsed).toEqual({
+      sessionId: "0123456789abcdef01234567",
+      writeToken: "tok_abcdefghijklmnopqrstuv",
+      slot: "host",
+    });
+
+    expect(parseSessionUploadHash("#upload=bad&token=short")).toBeNull();
+    expect(parseSessionUploadHash("#zresults=abc")).toBeNull();
+
+    const pendingHtml = renderSessionUploadDialogInner({
+      open: true,
+      target: parsed,
+      uploading: false,
+      fileName: null,
+      checkCount: null,
+      uploaded: false,
+      error: null,
+      hasParsedFallback: false,
+    });
+    expect(pendingHtml).toContain("Cloud PC / VDA Host Slot");
+    expect(pendingHtml).toContain("w365check-host-results.json");
+    expect(pendingHtml).toContain('id="session-upload-dropzone"');
+
+    const doneHtml = renderSessionUploadDialogInner({
+      open: true,
+      target: parsed,
+      uploading: false,
+      fileName: "w365check-host-results.json",
+      checkCount: 9,
+      uploaded: true,
+      error: null,
+      hasParsedFallback: true,
+    });
+    expect(doneHtml).toContain("Uploaded to Your Open Scan Session!");
+    expect(doneHtml).toContain("9 checks");
+    expect(doneHtml).toContain('id="btn-session-upload-view-here"');
   });
 });

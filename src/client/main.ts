@@ -61,6 +61,12 @@ import {
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
 import { renderAllClearBanner, renderDeepScanScorecard } from "./ui/deep-scan-panel";
 import { renderVerdictAndSchematic } from "./ui/path-map";
+import {
+  parseSessionUploadHash,
+  renderSessionUploadDialogInner,
+  type SessionUploadTarget,
+  type SessionUploadUiState,
+} from "./ui/session-upload";
 import { mountStatsPage } from "./ui/stats-page";
 import {
   parseTipAmountOption,
@@ -86,6 +92,7 @@ interface AppState {
   turnstileSiteKey: string;
   companion: CompanionUiState;
   deepScanPrompt: DeepScanPromptUiState;
+  sessionUpload: SessionUploadUiState;
   ai: AiUiState;
   feedback: FeedbackUiState;
   tipAmount: TipAmountOption;
@@ -132,6 +139,16 @@ const state: AppState = {
     dontAskAgain: false,
     copiedTarget: null,
   },
+  sessionUpload: {
+    open: false,
+    target: null,
+    uploading: false,
+    fileName: null,
+    checkCount: null,
+    uploaded: false,
+    error: null,
+    hasParsedFallback: false,
+  },
   ai: {
     tab: "summary",
     loading: false,
@@ -161,6 +178,7 @@ let pollTimer: number | null = null;
 let toastTimer: number | null = null;
 let deepScanCopiedTimer: number | null = null;
 let mergeHighlightTimer: number | null = null;
+let lastUploadedReportFallback: ScanReport | null = null;
 let clientErrorsSent = 0;
 const turnstileWidgets = new Map<string, string>();
 const CHECK_ID_SAFE_RE = /^[BLC]-[A-Z0-9-]{2,32}$/;
@@ -1828,6 +1846,153 @@ function syncDeepScanDialog(ensureOpen: boolean) {
   dlg.querySelector("#deep-scan-manual-cmd-text")?.addEventListener("copy", handleManualSelectionCopy);
 }
 
+function getOrCreateSessionUploadDialog(): HTMLDialogElement {
+  let dlg = document.getElementById("session-upload-dialog") as HTMLDialogElement | null;
+  if (!dlg) {
+    dlg = document.createElement("dialog");
+    dlg.id = "session-upload-dialog";
+    dlg.className = "privacy-dialog deep-scan-dialog";
+    dlg.setAttribute("aria-labelledby", "session-upload-title");
+    document.body.appendChild(dlg);
+  }
+  return dlg;
+}
+
+function openSessionUploadDialog(target: SessionUploadTarget) {
+  lastUploadedReportFallback = null;
+  state.sessionUpload = {
+    open: true,
+    target,
+    uploading: false,
+    fileName: null,
+    checkCount: null,
+    uploaded: false,
+    error: null,
+    hasParsedFallback: false,
+  };
+  try {
+    if (window.location.hash.startsWith("#upload=")) {
+      window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    }
+  } catch {
+    // Ignore history API restrictions
+  }
+  syncSessionUploadDialog(true);
+}
+
+function closeSessionUploadDialog() {
+  state.sessionUpload.open = false;
+  const dlg = document.getElementById("session-upload-dialog") as HTMLDialogElement | null;
+  if (dlg?.open) dlg.close();
+}
+
+async function handleSessionUploadFile(file: File) {
+  const target = state.sessionUpload.target;
+  if (!target || state.sessionUpload.uploading) return;
+
+  state.sessionUpload.uploading = true;
+  state.sessionUpload.fileName = file.name;
+  state.sessionUpload.error = null;
+  syncSessionUploadDialog(false);
+
+  try {
+    const rawText = await file.text();
+    const parsed = parseImportedScanJson(JSON.parse(rawText));
+    lastUploadedReportFallback = parsed;
+    state.sessionUpload.hasParsedFallback = true;
+    state.sessionUpload.checkCount = parsed.checks.length;
+
+    const res = await fetch(`/api/sessions/${target.sessionId}?slot=${target.slot}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Write-Token": target.writeToken,
+      },
+      body: rawText,
+    });
+
+    if (res.ok) {
+      state.sessionUpload.uploaded = true;
+      state.sessionUpload.error = null;
+      showToast("Uploaded to your active scan session! Return to your original tab.");
+    } else if (res.status === 404) {
+      state.sessionUpload.error =
+        "This 15-minute session expired or already completed. Click 'View Results Locally Here' below, or import this JSON file directly in your open browser tab via Import JSON.";
+    } else if (res.status === 409) {
+      state.sessionUpload.error =
+        "This slot was already uploaded for this session. Return to your original browser tab or click 'View Results Locally Here' below.";
+    } else if (res.status === 403) {
+      state.sessionUpload.error =
+        "Write token was rejected for this session. Verify you copied the full URL from PowerShell, or click 'View Results Locally Here' below.";
+    } else {
+      const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+      state.sessionUpload.error =
+        errBody?.error ?? `Upload failed with HTTP ${res.status}. You can still view the file locally below.`;
+    }
+  } catch (err) {
+    state.sessionUpload.error =
+      err instanceof Error
+        ? `Could not upload file: ${err.message}`
+        : "Invalid JSON file or network error during upload.";
+  } finally {
+    state.sessionUpload.uploading = false;
+    syncSessionUploadDialog(false);
+  }
+}
+
+function syncSessionUploadDialog(ensureOpen: boolean) {
+  const dlg = getOrCreateSessionUploadDialog();
+  dlg.innerHTML = renderSessionUploadDialogInner(state.sessionUpload);
+
+  if (ensureOpen && !dlg.open) {
+    dlg.showModal();
+  }
+
+  dlg.oncancel = (e) => {
+    e.preventDefault();
+    closeSessionUploadDialog();
+  };
+
+  dlg.querySelector("#btn-close-session-upload")?.addEventListener("click", closeSessionUploadDialog);
+  dlg.querySelector("#btn-session-upload-cancel")?.addEventListener("click", closeSessionUploadDialog);
+  dlg.querySelector("#btn-session-upload-done")?.addEventListener("click", closeSessionUploadDialog);
+
+  dlg.querySelector("#btn-session-upload-view-here")?.addEventListener("click", () => {
+    if (!lastUploadedReportFallback) return;
+    const merged = mergeReports(state.report, lastUploadedReportFallback);
+    setReport(merged);
+    closeSessionUploadDialog();
+    render();
+    triggerDeepScanArrival();
+    showToast("Loaded uploaded results into this tab.");
+  });
+
+  const fileInput = dlg.querySelector<HTMLInputElement>("#session-upload-file");
+  fileInput?.addEventListener("change", (e) => {
+    const inputEl = e.target as HTMLInputElement;
+    const file = inputEl.files?.[0];
+    inputEl.value = "";
+    if (file) void handleSessionUploadFile(file);
+  });
+
+  const dropzone = dlg.querySelector<HTMLElement>("#session-upload-dropzone");
+  if (dropzone) {
+    dropzone.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropzone.classList.add("dragover");
+    });
+    dropzone.addEventListener("dragleave", () => {
+      dropzone.classList.remove("dragover");
+    });
+    dropzone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dropzone.classList.remove("dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void handleSessionUploadFile(file);
+    });
+  }
+}
+
 function closeFeedbackDialog() {
   state.feedback.open = false;
   const dlg = document.getElementById("feedback-dialog") as HTMLDialogElement | null;
@@ -2009,9 +2174,13 @@ async function bootstrap() {
     // Keep default local dummy key
   }
 
-  // Decode shared #zresults= link immediately if present (never runs silent probes on plain visits)
+  // Handle fragment-only session upload links (#upload=<id>&token=<token>&slot=<client|host>)
+  // or shared #zresults= links immediately (never runs silent probes on plain visits)
   const hash = window.location.hash;
-  if (hash.startsWith("#zresults=")) {
+  const uploadTarget = parseSessionUploadHash(hash);
+  if (uploadTarget) {
+    openSessionUploadDialog(uploadTarget);
+  } else if (hash.startsWith("#zresults=")) {
     try {
       const decoded = await decodeZResults(hash.slice("#zresults=".length));
       setReport(decoded);

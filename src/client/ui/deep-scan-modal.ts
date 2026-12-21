@@ -258,7 +258,7 @@ export function renderDeepScanDialogInner(
           <strong>Corporate firewall or proxy blocking auto-upload?</strong>
         </div>
         <p class="corp-upload-copy">
-          Many corporate networks, Zscaler rules, and Cloud PC / VDA egress policies block <code class="mono">w365check.tylermiranda.com</code>, which can prevent the one-liner download or automatic upload from completing. If that happens, run offline and import the JSON file manually:
+          Many corporate networks, Zscaler rules, and Cloud PC / VDA egress policies block <code class="mono">w365check.tylermiranda.com</code> from PowerShell, which can prevent auto-upload from completing. When blocked, the script prints a direct <strong>browser upload URL</strong> linked to this exact session (so any browser with access can upload your JSON straight back into this tab), or you can run offline and import manually:
         </p>
         <details class="deep-scan-manual">
           <summary>Show step-by-step manual download &amp; offline JSON import walkthrough</summary>
