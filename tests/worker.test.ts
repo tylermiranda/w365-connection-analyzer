@@ -15,7 +15,7 @@ import {
   normalizeRateLimitIp,
   type WorkerEnv,
 } from "../src/worker/edge";
-import { handleFeedback, sanitizeGitHubMarkdown } from "../src/worker/feedback";
+import { handleFeedback, sanitizeGitHubMarkdown, signStandardWebhook } from "../src/worker/feedback";
 import { handleCreateSession, handleGetSession, handleUploadSession } from "../src/worker/sessions";
 import { handleStats, handleTelemetry } from "../src/worker/telemetry";
 import { verifyTurnstileToken } from "../src/worker/turnstile";
@@ -1401,6 +1401,287 @@ describe("Worker Feedback -> GitHub Issues Endpoint", () => {
     const body = (await res.json()) as { reason: string; fallbackUrl: string };
     expect(body.reason).toBe("github_unconfigured");
     expect(body.fallbackUrl).toContain("enhancement");
+  });
+
+  it("dispatches signed Standard Webhooks payload on issue creation and skips webhook on duplicate", async () => {
+    const rawSecretBytes = new Uint8Array(32).fill(0x5a);
+    const webhookSecret = `whsec_${btoa(String.fromCharCode(...rawSecretBytes))}`;
+    const webhookUrl = "https://signal.openbot.run/v1/webhooks/test-route-id";
+    const { env, mock } = makeEnv({
+      OPENBOT_WEBHOOK_URL: `  ${webhookUrl}  `,
+      OPENBOT_WEBHOOK_SECRET: ` ${webhookSecret}\n`,
+    });
+
+    const waitPromises: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        waitPromises.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith("https://api.github.com/")) {
+        return new Response(
+          JSON.stringify({
+            number: 77,
+            html_url: "https://github.com/tylermiranda/w365-connection-analyzer/issues/77",
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(JSON.stringify({ accepted: true }), { status: 202 });
+    }) as unknown as typeof fetch;
+
+    const payload = {
+      category: "feature",
+      title: "Add live packet loss histogram",
+      description: "Show a rolling 30-second packet loss chart during the local UDP check.",
+      turnstileToken: "valid",
+    };
+
+    const res = await handleFeedback(
+      new Request(`${TEST_ORIGIN}/api/feedback`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      ctx,
+      async () => true,
+      fetchMock,
+    );
+
+    expect(res.status).toBe(201);
+    await Promise.all(waitPromises);
+
+    const calls = (fetchMock as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0]).toBe(webhookUrl);
+    const whInit = calls[1][1] as RequestInit;
+    const headers = whInit.headers as Record<string, string>;
+    const bodyText = whInit.body as string;
+
+    expect(headers["webhook-id"]).toMatch(/^msg_/);
+    expect(headers["webhook-timestamp"]).toMatch(/^\d+$/);
+    const expectedSig = await signStandardWebhook(
+      webhookSecret,
+      headers["webhook-id"],
+      headers["webhook-timestamp"],
+      bodyText,
+    );
+    expect(headers["webhook-signature"]).toBe(expectedSig);
+
+    const parsed = JSON.parse(bodyText) as {
+      type: string;
+      occurredAt: string;
+      timestamp: string;
+      data: { issue_number: number; category: string; labels: string[]; title: string };
+      issue_number: number;
+    };
+    expect(parsed.type).toBe("w365check.issue_reported");
+    expect(parsed.occurredAt).toBe(parsed.timestamp);
+    expect(parsed.data.issue_number).toBe(77);
+    expect(parsed.issue_number).toBe(77);
+    expect(parsed.data.category).toBe("feature");
+    expect(parsed.data.labels).toEqual(["user-reported", "enhancement", "triage"]);
+    expect(parsed.data.title).toBe("[Feature] Add live packet loss histogram");
+    expect(mock.feedbackReports[0]?.webhook_status).toBe("github_and_openbot_notified");
+
+    // Duplicate submission within 10 minutes must NOT trigger a second webhook
+    const dupRes = await handleFeedback(
+      new Request(`${TEST_ORIGIN}/api/feedback`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.77",
+        },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      ctx,
+      async () => true,
+      fetchMock,
+    );
+    expect(dupRes.status).toBe(200);
+    await Promise.all(waitPromises);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries transient 5xx webhook failures once with same webhook-id and records persistent failures", async () => {
+    const rawSecretBytes = new Uint8Array(32).fill(0x22);
+    const webhookSecret = `whsec_${btoa(String.fromCharCode(...rawSecretBytes))}`;
+    const webhookUrl = "https://signal.openbot.run/v1/webhooks/retry-route";
+
+    // Case 1: 503 on first attempt, 202 on retry -> github_and_openbot_notified with identical webhook-id
+    const { env: retryEnv, mock: retryMock } = makeEnv({
+      OPENBOT_WEBHOOK_URL: webhookUrl,
+      OPENBOT_WEBHOOK_SECRET: webhookSecret,
+    });
+    const retryWaits: Promise<unknown>[] = [];
+    const retryCtx = {
+      waitUntil(p: Promise<unknown>) {
+        retryWaits.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    let whAttempt = 0;
+    const retryFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("https://api.github.com/")) {
+        return new Response(
+          JSON.stringify({
+            number: 88,
+            html_url: "https://github.com/tylermiranda/w365-connection-analyzer/issues/88",
+          }),
+          { status: 201 },
+        );
+      }
+      whAttempt++;
+      return new Response("ok", { status: whAttempt === 1 ? 503 : 202 });
+    }) as unknown as typeof fetch;
+
+    const retryRes = await handleFeedback(
+      new Request(`${TEST_ORIGIN}/api/feedback`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.88",
+        },
+        body: JSON.stringify({
+          category: "bug",
+          title: "Transient retry verification",
+          description: "Testing that a 503 webhook failure retries once cleanly.",
+          turnstileToken: "valid",
+        }),
+      }),
+      retryEnv,
+      retryCtx,
+      async () => true,
+      retryFetch,
+    );
+    expect(retryRes.status).toBe(201);
+    await Promise.all(retryWaits);
+    const retryCalls = (retryFetch as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    expect(retryCalls).toHaveLength(3);
+    expect((retryCalls[1][1] as RequestInit).headers).toEqual((retryCalls[2][1] as RequestInit).headers);
+    expect(retryMock.feedbackReports[0]?.webhook_status).toBe("github_and_openbot_notified");
+
+    // Case 2: 401 unauthorized does NOT retry and records webhook_http_401
+    const { env: failEnv, mock: failMock } = makeEnv({
+      OPENBOT_WEBHOOK_URL: webhookUrl,
+      OPENBOT_WEBHOOK_SECRET: webhookSecret,
+    });
+    const failWaits: Promise<unknown>[] = [];
+    const failCtx = {
+      waitUntil(p: Promise<unknown>) {
+        failWaits.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const failFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("https://api.github.com/")) {
+        return new Response(
+          JSON.stringify({
+            number: 89,
+            html_url: "https://github.com/tylermiranda/w365-connection-analyzer/issues/89",
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response("invalid signature", { status: 401 });
+    }) as unknown as typeof fetch;
+
+    const failRes = await handleFeedback(
+      new Request(`${TEST_ORIGIN}/api/feedback`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.89",
+        },
+        body: JSON.stringify({
+          category: "bug",
+          title: "Persistent 401 failure recording",
+          description: "Testing that a 401 webhook response records explicit status without retrying.",
+          turnstileToken: "valid",
+        }),
+      }),
+      failEnv,
+      failCtx,
+      async () => true,
+      failFetch,
+    );
+    expect(failRes.status).toBe(201);
+    await Promise.all(failWaits);
+    expect((failFetch as unknown as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(2);
+    expect(failMock.feedbackReports[0]?.webhook_status).toBe("webhook_http_401");
+  });
+
+  it("supports token-in-URL OpenBot webhooks without signature headers when OPENBOT_WEBHOOK_SECRET is unset", async () => {
+    const tokenUrl = "https://signal.openbot.run/v1/webhooks/route-uuid/secret-capability-token";
+    const { env, mock } = makeEnv({
+      OPENBOT_WEBHOOK_URL: tokenUrl,
+      OPENBOT_WEBHOOK_SECRET: "",
+    });
+    const waits: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil(p: Promise<unknown>) {
+        waits.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).startsWith("https://api.github.com/")) {
+        return new Response(
+          JSON.stringify({
+            number: 91,
+            html_url: "https://github.com/tylermiranda/w365-connection-analyzer/issues/91",
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response("", { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const res = await handleFeedback(
+      new Request(`${TEST_ORIGIN}/api/feedback`, {
+        method: "POST",
+        headers: {
+          Origin: TEST_ORIGIN,
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.91",
+        },
+        body: JSON.stringify({
+          category: "bug",
+          title: "Token-in-URL OpenBot webhook dispatch",
+          description: "Verify webhook sends only Content-Type when no signing secret is configured.",
+          turnstileToken: "valid",
+        }),
+      }),
+      env,
+      ctx,
+      async () => true,
+      fetchMock,
+    );
+
+    expect(res.status).toBe(201);
+    await Promise.all(waits);
+    const calls = (fetchMock as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[1][0]).toBe(tokenUrl);
+    const headers = (calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(headers).toEqual({ "Content-Type": "application/json" });
+    expect(mock.feedbackReports[0]?.webhook_status).toBe("github_and_openbot_notified");
   });
 });
 

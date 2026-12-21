@@ -76,13 +76,13 @@ function buildFallbackIssueUrl(
   return url.slice(0, 3500);
 }
 
-async function signStandardWebhook(
+export async function signStandardWebhook(
   secret: string,
   msgId: string,
   timestamp: string,
   payload: string,
 ): Promise<string> {
-  const b64 = secret.replace(/^whsec_/, "");
+  const b64 = secret.trim().replace(/^whsec_/, "");
   const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, [
     "sign",
@@ -467,7 +467,9 @@ export async function handleFeedback(
     );
   }
 
-  const initialWebhookStatus = env.OPENBOT_WEBHOOK_URL ? "pending" : "github_created";
+  const webhookUrl = (env.OPENBOT_WEBHOOK_URL ?? "").trim();
+  const webhookSecret = (env.OPENBOT_WEBHOOK_SECRET ?? "").trim();
+  const initialWebhookStatus = webhookUrl ? "pending" : "github_created";
   const insertRes = await env.DB.prepare(
     `INSERT INTO feedback_reports (created_at, category, content_hash, github_issue_number, github_issue_url, webhook_status)
      VALUES (?, ?, ?, ?, ?, ?)`,
@@ -478,7 +480,18 @@ export async function handleFeedback(
   const reportRowId =
     typeof insertRes.meta?.last_row_id === "number" ? insertRes.meta.last_row_id : null;
 
-  if (env.OPENBOT_WEBHOOK_URL) {
+  if (webhookUrl) {
+    const updateWebhookStatus = async (status: string) => {
+      if (reportRowId === null) return;
+      try {
+        await env.DB.prepare(`UPDATE feedback_reports SET webhook_status = ? WHERE id = ?`)
+          .bind(status, reportRowId)
+          .run();
+      } catch {
+        // Ignore non-fatal D1 status update failures inside waitUntil
+      }
+    };
+
     const notifyWebhook = async () => {
       try {
         const nowIso = new Date().toISOString();
@@ -501,28 +514,44 @@ export async function handleFeedback(
         const msgId = `msg_${crypto.randomUUID()}`;
         const ts = Math.floor(Date.now() / 1000).toString();
         const headers: Record<string, string> = { "Content-Type": "application/json" };
-        if (env.OPENBOT_WEBHOOK_SECRET) {
+        if (webhookSecret) {
           headers["webhook-id"] = msgId;
           headers["webhook-timestamp"] = ts;
           headers["webhook-signature"] = await signStandardWebhook(
-            env.OPENBOT_WEBHOOK_SECRET,
+            webhookSecret,
             msgId,
             ts,
             payload,
           );
         }
-        const whResp = await fetchImpl(env.OPENBOT_WEBHOOK_URL!, {
-          method: "POST",
-          headers,
-          body: payload,
-        });
-        if (whResp.ok && reportRowId !== null) {
-          await env.DB.prepare(`UPDATE feedback_reports SET webhook_status = ? WHERE id = ?`)
-            .bind("github_and_openbot_notified", reportRowId)
-            .run();
+
+        let lastStatus: number | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const whResp = await fetchImpl(webhookUrl, {
+              method: "POST",
+              headers,
+              body: payload,
+            });
+            if (whResp.ok) {
+              await updateWebhookStatus("github_and_openbot_notified");
+              return;
+            }
+            lastStatus = whResp.status;
+            // Only retry transient server or rate-limit responses; keep same webhook-id for idempotency
+            if (whResp.status < 500 && whResp.status !== 429) {
+              break;
+            }
+          } catch {
+            lastStatus = null;
+          }
         }
+
+        await updateWebhookStatus(
+          lastStatus !== null ? `webhook_http_${lastStatus}` : "webhook_error",
+        );
       } catch {
-        // Pre-gated 15-minute GitHub poll routine remains the reliable fallback
+        await updateWebhookStatus("webhook_error");
       }
     };
     if (ctx) ctx.waitUntil(notifyWebhook());

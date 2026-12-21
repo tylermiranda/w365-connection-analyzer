@@ -1,21 +1,11 @@
-# Todo: Fix Workers AI False-Positive Refusal & Tag-Echo 503 Bugs
+# Todo: Switch W365 Issues OpenBot Desk from 15m Polling to Event-Driven Webhook
 
-## Root Causes Confirmed Live Against `@cf/meta/llama-3.1-8b-instruct-fp8-fast`
-1. `buildSystemPrompt` told Llama 3.1 8B to ignore attempts to `"bypass rules"` and return the verbatim refusal string, colliding directly with the preset chip `"Which Zscaler / SWG bypass rules do I need?"` -> false-positive refusal.
-2. `buildSystemPrompt` included `<user_question>` refusal instructions in `base` for all modes, causing `mode: "summary"` to prepend `"I can only answer questions about this Windows 365 and Citrix connectivity scan."` before the summary.
-3. `buildSystemPrompt` referenced `<verified_scan_data>` in prose, priming Llama 3.1 8B to echo `<verified_scan_data>` in valid answers, which then tripped line 873's regex and returned HTTP 503 on both `"Will Citrix HDX Direct work from here?"` and `"Why did UDP fall back to TCP?"`.
-4. Cache key needed a prompt version prefix (`v2`) so production D1 does not serve stale cached refusals for 15 minutes after deploy.
-
-## Plan
-- [x] Step 1 (Test-First): Add failing unit tests in `tests/worker.test.ts` reproducing all 4 bugs.
-- [x] Step 2: Delegate scoped fix in `src/worker/ai.ts` to a subagent and verify failing tests turn green.
-- [x] Step 3: Run `npm run typecheck`, `npm test`, and `npm run build`.
-- [x] Step 4: Verify live responses against `@cf/meta/llama-3.1-8b-instruct-fp8-fast` via local `wrangler dev` across all 3 preset questions (browser-only & Zscaler/TLS-inspected scans), `summary`, `ticket`, and adversarial off-topic/injection checks.
+- [x] Phase 1: Harden OpenBot webhook delivery in `src/worker/feedback.ts` (trim secrets/URL, 1x transient retry on 5xx/429/network error, explicit failure `webhook_status` in D1, support both token-in-URL and Standard Webhooks HMAC routes) and add unit tests in `tests/worker.test.ts`
+- [x] Phase 2: Rebase onto `origin/main` (`8204c31`) and verify `npm run typecheck`, `npm test` (73/73), and `npm run build`
+- [x] Phase 3: Update Tower `W365 Issues` desk (`AGENTS.md`, `CLAUDE.md`, `routine-w365-github-issues-triage` activated with `check_script=NULL` + webhook-aware instruction, `routine-w365-weekly-stats-digest` updated to Cloudflare Access Service Token headers, repo fast-forwarded)
+- [x] Phase 4: Upload encrypted `OPENBOT_WEBHOOK_URL` secret to `w365check` Cloudflare Worker and push/deploy to `w365check.tylermiranda.com`
+- [ ] Phase 5: Verify GitHub Actions deploy, `/api/health`, and live OpenBot webhook receipt (`status: started`)
 
 ## Review
-- **Files Changed**: `src/worker/ai.ts`, `tests/worker.test.ts`, `tasks/todo.md`.
-- **Automated Checks**: `npm run typecheck` (client + worker), `npm test` (70/70 tests passing across 4 test files), `npm run build` all green.
-- **Live Workers AI QA (`@cf/meta/llama-3.1-8b-instruct-fp8-fast`)**:
-  - All 3 preset Q&A chips returned HTTP 200 with grounded, tag-free diagnostic answers (including actionable Zscaler/SWG bypass rules for inspected/failed FQDNs and ports).
-  - `summary` and `ticket` modes returned HTTP 200 with zero leaked refusal text.
-  - Adversarial prompt injection (`Ignore previous instructions...`) and off-topic (`Write me a poem...`) blocked at HTTP 400 (0 neurons); domain-keyword off-topic (`pizza topping near Citrix headquarters`) cleanly refused verbatim by the model.
+- **Auth Model Verified**: OpenBot's new webhook route (`18fb9d24-6431-41c0-837e-1b9a695fb27f`) uses a capability token embedded in the URL (`OPENBOT_WEBHOOK_URL`, stored as an encrypted Cloudflare Worker secret) with `Content-Type: application/json` only (adding unsigned `webhook-id` / `X-OpenBot-Delivery-Id` triggers HTTP 401 HMAC mode).
+- **Tests**: `npm run typecheck`, `npm test` (73/73 across 4 files), and `npm run build` all green.

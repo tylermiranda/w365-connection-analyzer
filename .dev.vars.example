@@ -9,5 +9,6 @@ IP_HASH_SALT=local-dev-salt-change-in-production
 # Local wrangler dev only (ignored outside localhost + dummy Turnstile secret)
 # CF_ACCESS_DEV_BYPASS=true
 # GITHUB_ISSUES_TOKEN=github_pat_scoped_to_issues_read_write_only
-# OPENBOT_WEBHOOK_URL=https://signal.openbot.run/v1/webhooks/your-route-id
+# OPENBOT_WEBHOOK_URL=https://signal.openbot.run/v1/webhooks/your-route-id/your-route-token
+# Optional: only set OPENBOT_WEBHOOK_SECRET when using a Standard Webhooks HMAC route (leave unset for token-in-URL routes)
 # OPENBOT_WEBHOOK_SECRET=whsec_your_standard_webhooks_secret
