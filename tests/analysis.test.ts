@@ -1124,7 +1124,10 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
       Write-Output "UPLOAD=$uploadUrl"
       Write-Output "MANUAL=$manualUrl"
     `;
-    const out = execFileSync("pwsh", ["-NoProfile", "-Command", evalScript], { encoding: "utf8" });
+    const out = execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", evalScript], {
+      encoding: "utf8",
+      env: { ...process.env, POWERSHELL_TELEMETRY_OPTOUT: "1" },
+    });
     expect(out).toContain(
       "UPLOAD=https://w365check.tylermiranda.com/api/sessions/0123456789abcdef01234567?slot=host",
     );
@@ -1136,7 +1139,7 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(ps1).not.toContain("Join-Path (Get-Location)");
     expect(ps1).toContain("Get-OutputDirectoryCandidates");
     expect(ps1).toContain('Join-Path $userProfile "Downloads"');
-  });
+  }, 15_000);
 
   it("parses #upload= fragment links and renders the manual session upload modal", () => {
     const parsed = parseSessionUploadHash(
