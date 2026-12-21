@@ -530,38 +530,47 @@ function renderClientsPluginsPillar(report: ScanReport): string {
   const winVer = lc?.windowsAppVersion ?? null;
   const cwaVer = lc?.citrixWorkspaceVersion ?? null;
   const isMac = /mac|darwin/i.test(lc?.osName ?? "");
+  const profile = report.context.profile;
 
-  rows.push(`
-    <div class="sc-row">
-      <span class="sc-label">Windows App</span>
-      <div class="sc-val">
-        ${
-          winVer
-            ? `<div class="sc-chip-row"><span class="sc-chip mono">v${escapeHtml(winVer)}</span><span class="sc-chip pass">Installed</span></div>`
-            : `<span class="sc-muted">Not detected</span>`
-        }
+  if (profile !== "citrix" || winVer) {
+    rows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Windows App</span>
+        <div class="sc-val">
+          ${
+            winVer
+              ? `<div class="sc-chip-row"><span class="sc-chip mono">v${escapeHtml(winVer)}</span><span class="sc-chip pass">Installed</span></div>`
+              : `<span class="sc-muted">Not detected</span>`
+          }
+        </div>
       </div>
-    </div>
-  `);
-  if (winVer) statuses.push("pass");
-
-  let cwaHtml = `<span class="sc-muted">Not detected</span>`;
-  if (cwaVer) {
-    const parsedCwa = parseCwaYearMonth(cwaVer);
-    const minReq = isMac ? 2411 : 2409;
-    const hdxOk = parsedCwa === null ? true : parsedCwa >= minReq;
-    statuses.push(hdxOk ? "pass" : "warn");
-    cwaHtml = `<div class="sc-chip-row">
-      <span class="sc-chip mono">v${escapeHtml(cwaVer)}</span>
-      <span class="sc-chip ${hdxOk ? "pass" : "warn"}">${hdxOk ? "HDX Direct ready" : `Needs ${minReq}+`}</span>
-    </div>`;
+    `);
+    if (winVer) statuses.push("pass");
   }
-  rows.push(`
-    <div class="sc-row">
-      <span class="sc-label">Citrix Workspace</span>
-      <div class="sc-val">${cwaHtml}</div>
-    </div>
-  `);
+
+  if (profile !== "w365" || cwaVer) {
+    let cwaHtml = `<span class="sc-muted">Not detected</span>`;
+    if (cwaVer) {
+      const parsedCwa = parseCwaYearMonth(cwaVer);
+      const minReq = isMac ? 2411 : 2409;
+      const hdxOk = profile === "w365" || parsedCwa === null ? true : parsedCwa >= minReq;
+      if (profile !== "w365") statuses.push(hdxOk ? "pass" : "warn");
+      cwaHtml = `<div class="sc-chip-row">
+        <span class="sc-chip mono">v${escapeHtml(cwaVer)}</span>
+        ${
+          profile !== "w365"
+            ? `<span class="sc-chip ${hdxOk ? "pass" : "warn"}">${hdxOk ? "HDX Direct ready" : `Needs ${minReq}+`}</span>`
+            : `<span class="sc-chip pass">Installed</span>`
+        }
+      </div>`;
+    }
+    rows.push(`
+      <div class="sc-row">
+        <span class="sc-label">Citrix Workspace</span>
+        <div class="sc-val">${cwaHtml}</div>
+      </div>
+    `);
+  }
 
   const pluginCheckMap: Record<PluginCheckId, string> = {
     zoom: "L-PLUGIN-ZOOM",

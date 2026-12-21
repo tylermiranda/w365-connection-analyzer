@@ -260,7 +260,13 @@ export function renderDeepScanDialogInner(
             <strong>Run on your Client Device</strong>
           </div>
           <p class="deep-scan-flow-copy">
-            Run a quick command on your local PC or Mac to test raw UDP 3478/443, SSL inspection, Path MTU, and local VDI apps.
+            ${
+              profile === "w365"
+                ? "Run a quick command on your local PC or Mac to test raw UDP 3478 Shortpath, SSL inspection, Path MTU, and Windows App / VDI plugins."
+                : profile === "citrix"
+                  ? "Run a quick command on your local PC or Mac to test raw UDP 443 EDT, HDX STUN/NAT, SSL inspection, Path MTU, and Citrix Workspace / VDI plugins."
+                  : "Run a quick command on your local PC or Mac to test raw UDP 3478/443, SSL inspection, Path MTU, and local VDI apps."
+            }
           </p>
         </div>
         <div class="deep-scan-flow-card">

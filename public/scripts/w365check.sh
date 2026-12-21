@@ -14,7 +14,7 @@ set -euo pipefail
 
 SESSION=""
 TOKEN=""
-PROFILE="all"
+PROFILE="citrix"
 PLUGINS="zoom,teams"
 WORKSPACE_FQDN=""
 NETSCALER_FQDN=""
@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --session) SESSION="${2:-}"; shift 2 ;;
     --token) TOKEN="${2:-}"; shift 2 ;;
-    --profile) PROFILE="$(printf '%s' "${2:-all}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
+    --profile) PROFILE="$(printf '%s' "${2:-citrix}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
     --plugins) PLUGINS="$(printf '%s' "${2:-zoom,teams}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
     --workspace-fqdn) WORKSPACE_FQDN="${2:-}"; shift 2 ;;
     --netscaler-fqdn) NETSCALER_FQDN="${2:-}"; shift 2 ;;
@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --dry-run-json) DRY_RUN_JSON="1"; NO_UPLOAD="1"; shift ;;
     --api-base) API_BASE="${2:-$API_BASE}"; shift 2 ;;
     -h|--help)
-      echo "Usage: bash w365check.sh [--session ID --token TOK] [--profile all|w365|citrix] [--plugins zoom,teams|all|none] [--workspace-fqdn FQDN] [--netscaler-fqdn FQDN] [--no-upload] [--dry-run-json]"
+      echo "Usage: bash w365check.sh [--session ID --token TOK] [--profile citrix|w365|all] [--plugins zoom,teams|all|none] [--workspace-fqdn FQDN] [--netscaler-fqdn FQDN] [--no-upload] [--dry-run-json]"
       exit 0
       ;;
     *) shift ;;

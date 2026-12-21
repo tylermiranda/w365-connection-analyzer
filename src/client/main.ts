@@ -128,7 +128,7 @@ const savedTheme =
 
 const state: AppState = {
   theme: savedTheme,
-  profile: "all",
+  profile: "citrix",
   showCustomTarget: false,
   workspaceFqdn: "",
   netscalerFqdn: "",
@@ -343,6 +343,9 @@ function formatLatencyMs(value: unknown): string {
 }
 
 function validateCustomFqdnInputs(): { ok: true; workspaceFqdn: string; netscalerFqdn: string } | { ok: false; error: string } {
+  if (state.profile === "w365") {
+    return { ok: true, workspaceFqdn: "", netscalerFqdn: "" };
+  }
   const wsCheck = validateCustomFqdn(state.workspaceFqdn);
   if (!wsCheck.valid) {
     return { ok: false, error: wsCheck.error ?? "Invalid Workspace hostname." };
@@ -397,8 +400,9 @@ function setReport(report: ScanReport) {
 }
 
 async function runBrowserCheck() {
-  const wsCheck = validateCustomFqdn(state.workspaceFqdn);
-  const nsCheck = validateCustomFqdn(state.netscalerFqdn);
+  const allowCustomCitrix = state.profile !== "w365";
+  const wsCheck = allowCustomCitrix ? validateCustomFqdn(state.workspaceFqdn) : { valid: true, normalized: "" };
+  const nsCheck = allowCustomCitrix ? validateCustomFqdn(state.netscalerFqdn) : { valid: true, normalized: "" };
   if (!wsCheck.valid) {
     state.customError = wsCheck.error ?? "Invalid Workspace hostname.";
     render();
@@ -411,8 +415,20 @@ async function runBrowserCheck() {
   }
 
   state.customError = null;
-  state.workspaceFqdn = wsCheck.normalized;
-  state.netscalerFqdn = nsCheck.normalized;
+  if (allowCustomCitrix) {
+    state.workspaceFqdn = wsCheck.normalized;
+    state.netscalerFqdn = nsCheck.normalized;
+  }
+  const activeWsFqdn = allowCustomCitrix ? state.workspaceFqdn : "";
+  const activeNsFqdn = allowCustomCitrix ? state.netscalerFqdn : "";
+  const sameProfileAsReport = state.report?.context.profile === state.profile;
+  if (!sameProfileAsReport) {
+    state.companion.clientMerged = false;
+    state.companion.hostMerged = false;
+    state.companion.clientCheckCount = 0;
+    state.companion.hostCheckCount = 0;
+    state.companion.mergedNotice = null;
+  }
   state.isRunning = true;
   state.ai.lastResponse = null;
   state.scanStages = createInitialScanStages(state.profile);
@@ -456,8 +472,8 @@ async function runBrowserCheck() {
 
   const endpointsPromise = runBrowserEndpointProbes(
     state.profile,
-    state.workspaceFqdn,
-    state.netscalerFqdn,
+    activeWsFqdn,
+    activeNsFqdn,
   ).then((list) => {
     const w365List = list.filter((c) => c.category === "w365_native");
     const ctxList = list.filter(
@@ -513,8 +529,8 @@ async function runBrowserCheck() {
     schemaVersion: "1.0",
     context: {
       profile: state.profile,
-      workspaceFqdn: state.workspaceFqdn || undefined,
-      netscalerFqdn: state.netscalerFqdn || undefined,
+      workspaceFqdn: activeWsFqdn || undefined,
+      netscalerFqdn: activeNsFqdn || undefined,
       startedAt,
       completedAt: new Date().toISOString(),
       browserUserAgent: navigator.userAgent,
@@ -524,15 +540,16 @@ async function runBrowserCheck() {
     edge,
     speed,
     webrtc: webrtcRes.telemetry,
-    localClient: state.report?.localClient ?? null,
-    hostClient: state.report?.hostClient ?? null,
+    localClient: sameProfileAsReport ? (state.report?.localClient ?? null) : null,
+    hostClient: sameProfileAsReport ? (state.report?.hostClient ?? null) : null,
     popRouting,
     checks: allChecks,
   };
 
-  // Preserve any already-merged local script checks if the user re-runs browser probes
-  const existingLocalChecks =
-    state.report?.checks.filter((c) => c.origin !== "browser") ?? [];
+  // Preserve any already-merged local script checks if the user re-runs browser probes for the same profile
+  const existingLocalChecks = sameProfileAsReport
+    ? (state.report?.checks.filter((c) => c.origin !== "browser") ?? [])
+    : [];
   if (existingLocalChecks.length > 0 && state.report) {
     const merged = mergeReports(browserReport, {
       ...state.report,
@@ -566,7 +583,7 @@ async function runBrowserCheck() {
       usedScript:
         state.report.context.sources.includes("local_script") ||
         state.report.context.sources.includes("host_script"),
-      usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+      usedCustomTarget: Boolean(activeWsFqdn || activeNsFqdn),
       durationMs: Math.round(performance.now() - startedPerf),
       checks: toTelemetryChecks(allChecks),
     });
@@ -734,7 +751,7 @@ function startSessionPolling(sessionId: string) {
             udpW365State: toUdpState(w365Udp),
             udpCitrixState: toUdpState(citrixEdt),
             usedScript: true,
-            usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+            usedCustomTarget: state.profile !== "w365" && Boolean(state.workspaceFqdn || state.netscalerFqdn),
             outcome: "client",
             checks: toTelemetryChecks(incoming.checks),
           });
@@ -760,7 +777,7 @@ function startSessionPolling(sessionId: string) {
             browserFamily,
             tlsInspected: incomingHost.checks.some((c) => c.tlsInspection === "inspected"),
             usedScript: true,
-            usedCustomTarget: Boolean(state.workspaceFqdn || state.netscalerFqdn),
+            usedCustomTarget: state.profile !== "w365" && Boolean(state.workspaceFqdn || state.netscalerFqdn),
             outcome: "host",
             checks: toTelemetryChecks(incomingHost.checks),
           });
@@ -1047,11 +1064,15 @@ function renderTlsLabel(tls: DiagnosticCheck["tlsInspection"]): { text: string; 
 function renderTable(checks: DiagnosticCheck[]): string {
   const visible = filterChecks(checks);
   if (visible.length === 0) {
+    const emptyTargetLabel =
+      state.profile === "w365"
+        ? "the Microsoft Windows 365 native path"
+        : "Citrix Gateway (Rendezvous v2 &amp; HDX Direct)";
     return `<div class="empty-ledger">
       ${
         state.report
           ? "No checks match this filter."
-          : 'Click <strong>Start Connection Check</strong> above to run browser probes across Windows 365 Native and Citrix Gateway.'
+          : `Click <strong>Start Connection Check</strong> above to run browser probes across ${emptyTargetLabel}.`
       }
     </div>`;
   }
@@ -1190,6 +1211,20 @@ function render() {
   const warningsCount = checks.filter(
     (c) => c.status === "warn" || c.status === "fail" || c.tlsInspection === "inspected",
   ).length;
+  const effectiveProfile: ProtocolProfile = state.report?.context.profile ?? state.profile;
+  const hasW365Checks = checks.some((c) => c.category === "w365_native");
+  const hasCitrixChecks = checks.some(
+    (c) =>
+      c.category === "citrix_gateway" ||
+      c.category === "citrix_hdx_direct" ||
+      c.category === "citrix_custom",
+  );
+  const showW365Filter = effectiveProfile === "all" || effectiveProfile === "w365" || hasW365Checks;
+  const showCitrixFilter = effectiveProfile === "all" || effectiveProfile === "citrix" || hasCitrixChecks;
+  const launchSubCopy =
+    state.profile === "w365"
+      ? "Runs directly from your device across the Microsoft Windows 365 Native path (Azure Front Door, RD Gateway &amp; Shortpath). Zero sign-in required. Nothing is probed until you click Start."
+      : "Runs directly from your device across Citrix Gateway (Rendezvous v2 EDT &amp; HDX Direct). Switch to Windows 365 Native anytime to check the Microsoft native path instead. Zero sign-in required.";
 
   app.innerHTML = `
     <header class="topbar">
@@ -1229,33 +1264,36 @@ function render() {
           <div>
             <h1 class="launch-headline">Verify your Cloud PC path before you connect.</h1>
             <p class="launch-sub">
-              Runs directly from your device across Microsoft Windows 365 and Citrix Gateway (Rendezvous v2 EDT &amp; HDX Direct). Zero sign-in required. Nothing is probed until you click Start.
+              ${launchSubCopy}
             </p>
             <div class="segmented" role="group" aria-label="Protocol profile">
-              <button type="button" data-profile="all" class="${state.profile === "all" ? "active" : ""}">W365 + Citrix</button>
-              <button type="button" data-profile="w365" class="${state.profile === "w365" ? "active" : ""}">Windows 365 Native</button>
               <button type="button" data-profile="citrix" class="${state.profile === "citrix" ? "active" : ""}">Citrix HDX Plus</button>
-            </div>
-            <div>
-              <button type="button" class="custom-target-toggle" id="btn-toggle-custom">
-                ${state.showCustomTarget ? "Hide custom Workspace or NetScaler FQDN" : "+ Add custom Workspace or NetScaler FQDN"}
-              </button>
+              <button type="button" data-profile="w365" class="${state.profile === "w365" ? "active" : ""}">Windows 365 Native</button>
             </div>
             ${
-              state.showCustomTarget
-                ? `<div class="custom-target-panel">
-                    <div class="field-group">
-                      <label for="input-workspace-fqdn">Citrix Workspace URL (optional)</label>
-                      <input id="input-workspace-fqdn" type="text" placeholder="company.cloud.com" value="${escapeHtml(state.workspaceFqdn)}" />
-                      <span class="field-hint">Tested directly from your browser/script.</span>
-                    </div>
-                    <div class="field-group">
-                      <label for="input-netscaler-fqdn">Custom NetScaler Gateway FQDN (optional)</label>
-                      <input id="input-netscaler-fqdn" type="text" placeholder="citrix.company.com" value="${escapeHtml(state.netscalerFqdn)}" />
-                      <span class="field-hint">TCP 443 in browser; raw UDP 443 EDT in script.</span>
-                    </div>
-                    ${state.customError ? `<div class="field-error" style="grid-column:1/-1;">${escapeHtml(state.customError)}</div>` : ""}
-                  </div>`
+              state.profile !== "w365"
+                ? `<div>
+                    <button type="button" class="custom-target-toggle" id="btn-toggle-custom">
+                      ${state.showCustomTarget ? "Hide custom Workspace or NetScaler FQDN" : "+ Add custom Workspace or NetScaler FQDN"}
+                    </button>
+                  </div>
+                  ${
+                    state.showCustomTarget
+                      ? `<div class="custom-target-panel">
+                          <div class="field-group">
+                            <label for="input-workspace-fqdn">Citrix Workspace URL (optional)</label>
+                            <input id="input-workspace-fqdn" type="text" placeholder="company.cloud.com" value="${escapeHtml(state.workspaceFqdn)}" />
+                            <span class="field-hint">Tested directly from your browser/script.</span>
+                          </div>
+                          <div class="field-group">
+                            <label for="input-netscaler-fqdn">Custom NetScaler Gateway FQDN (optional)</label>
+                            <input id="input-netscaler-fqdn" type="text" placeholder="citrix.company.com" value="${escapeHtml(state.netscalerFqdn)}" />
+                            <span class="field-hint">TCP 443 in browser; raw UDP 443 EDT in script.</span>
+                          </div>
+                          ${state.customError ? `<div class="field-error" style="grid-column:1/-1;">${escapeHtml(state.customError)}</div>` : ""}
+                        </div>`
+                      : ""
+                  }`
                 : ""
             }
           </div>
@@ -1282,9 +1320,9 @@ function render() {
         ${renderLiveScanStage(state.scanStages, state.isRunning)}
       </div>
 
-      ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning)}
+      ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning, state.profile)}
 
-      ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode, state.globeProjection)}
+      ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode, state.globeProjection, state.profile)}
 
       ${renderVdiExperiencePredictor(state.report, state.analysis)}
 
@@ -1339,8 +1377,16 @@ function render() {
                 }
                 <button type="button" class="filter-pill ${state.tableFilter === "passed" ? "active" : ""}" data-filter="passed">Passed (${passedCount})</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "warnings" ? "active" : ""}" data-filter="warnings">Warnings (${warningsCount})</button>
-                <button type="button" class="filter-pill ${state.tableFilter === "w365" ? "active" : ""}" data-filter="w365">Windows 365</button>
-                <button type="button" class="filter-pill ${state.tableFilter === "citrix" ? "active" : ""}" data-filter="citrix">Citrix</button>
+                ${
+                  showCitrixFilter
+                    ? `<button type="button" class="filter-pill ${state.tableFilter === "citrix" ? "active" : ""}" data-filter="citrix">Citrix</button>`
+                    : ""
+                }
+                ${
+                  showW365Filter
+                    ? `<button type="button" class="filter-pill ${state.tableFilter === "w365" ? "active" : ""}" data-filter="w365">Windows 365</button>`
+                    : ""
+                }
                 <button type="button" class="filter-pill ${state.tableFilter === "plugins" ? "active" : ""}" data-filter="plugins">Plugins &amp; Client</button>
               </div>
             </div>
@@ -1428,7 +1474,17 @@ function wireEvents() {
 
   document.querySelectorAll<HTMLButtonElement>("[data-profile]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.profile = btn.dataset.profile as ProtocolProfile;
+      const next = btn.dataset.profile as ProtocolProfile;
+      state.profile = next;
+      state.customError = null;
+      if (next === "w365") {
+        state.showCustomTarget = false;
+        if (state.tableFilter === "citrix") state.tableFilter = "all";
+        if (state.globeRouteFilter === "citrix") state.globeRouteFilter = "all";
+      } else if (next === "citrix") {
+        if (state.tableFilter === "w365") state.tableFilter = "all";
+        if (state.globeRouteFilter === "w365") state.globeRouteFilter = "all";
+      }
       render();
     });
   });

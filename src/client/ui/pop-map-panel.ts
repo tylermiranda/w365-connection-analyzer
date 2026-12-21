@@ -3,7 +3,7 @@ import {
   kmToMiles,
   type FiberEfficiencyResult,
 } from "../../shared/pops";
-import type { AnalysisResult, PopLocation, ScanReport } from "../../shared/types";
+import type { AnalysisResult, PopLocation, ProtocolProfile, ScanReport } from "../../shared/types";
 import type { GlobeArc, GlobeNode, GlobeSceneData, MapProjectionMode } from "./globe-canvas";
 
 export type GlobeRouteFilter = "all" | "w365" | "citrix" | "host";
@@ -309,7 +309,9 @@ export function renderPopGlobePanel(
   routeFilter: GlobeRouteFilter,
   activeFocusNode: string | null,
   projectionMode: MapProjectionMode = "globe",
+  activeProfile: ProtocolProfile = "citrix",
 ): string {
+  const effectiveProfile: ProtocolProfile = report?.context.profile ?? activeProfile;
   const pops = report?.popRouting ?? null;
   const conf = confidenceLabel(report);
   const isSat = Boolean(analysis?.isSatelliteOrAviation);
@@ -343,6 +345,18 @@ export function renderPopGlobePanel(
 
   const hostPop = pops?.hostCloudRegion ?? null;
 
+  const showW365 = effectiveProfile === "all" || effectiveProfile === "w365" || Boolean(w365Primary);
+  const showCitrix = effectiveProfile === "all" || effectiveProfile === "citrix" || Boolean(ctxPop);
+  const routeGroupCount = (showW365 ? 1 : 0) + (showCitrix ? 1 : 0) + (hostPop ? 1 : 0);
+  const efficiencyColCount = (showW365 ? 1 : 0) + (showCitrix ? 1 : 0);
+
+  const subtitleText =
+    showW365 && showCitrix
+      ? "Interactive 3D globe mapping your approximate IP location to active Azure Front Door / W365 and Citrix Gateway PoPs. Drag to rotate."
+      : showW365
+        ? "Interactive 3D globe mapping your approximate IP location to your active Azure Front Door / Windows 365 Gateway PoP. Drag to rotate."
+        : "Interactive 3D globe mapping your approximate IP location to your active Citrix Gateway Service PoP. Drag to rotate.";
+
   const w365Eff =
     w365Primary && w365Primary.distanceKm !== null && w365Primary.distanceKm !== undefined && w365Primary.latencyMs
       ? computeFiberEfficiency(w365Primary.distanceKm, w365Primary.latencyMs, isSat)
@@ -359,7 +373,7 @@ export function renderPopGlobePanel(
         <div>
           <h2 class="visual-panel-title">Global PoP Route &amp; Distance</h2>
           <p class="visual-panel-sub">
-            Interactive 3D globe mapping your approximate IP location to active Azure Front Door / W365 and Citrix Gateway PoPs. Drag to rotate.
+            ${escapeHtml(subtitleText)}
           </p>
         </div>
 
@@ -369,27 +383,39 @@ export function renderPopGlobePanel(
             ${escapeHtml(conf.text)}
           </span>
 
-          <div class="route-chips" role="tablist" aria-label="Filter PoP routes on globe">
-            <button type="button" class="route-chip ${routeFilter === "all" ? "active" : ""}" data-globe-route="all" role="tab" aria-selected="${routeFilter === "all"}">All Routes</button>
-            <button type="button" class="route-chip ${routeFilter === "w365" ? "active" : ""}" data-globe-route="w365" role="tab" aria-selected="${routeFilter === "w365"}">
-              <span class="route-swatch" style="background:#10b981;"></span>W365 / Azure
-            </button>
-            <button type="button" class="route-chip ${routeFilter === "citrix" ? "active" : ""}" data-globe-route="citrix" role="tab" aria-selected="${routeFilter === "citrix"}">
-              <span class="route-swatch" style="background:#3b82f6;"></span>Citrix Gateway
-            </button>
-            ${
-              hostPop
-                ? `<button type="button" class="route-chip ${routeFilter === "host" ? "active" : ""}" data-globe-route="host" role="tab" aria-selected="${routeFilter === "host"}">
-                    <span class="route-swatch" style="background:#f59e0b;"></span>+ Cloud PC Host
-                  </button>`
-                : ""
-            }
-          </div>
+          ${
+            routeGroupCount > 1
+              ? `<div class="route-chips" role="tablist" aria-label="Filter PoP routes on globe">
+                  <button type="button" class="route-chip ${routeFilter === "all" ? "active" : ""}" data-globe-route="all" role="tab" aria-selected="${routeFilter === "all"}">All Routes</button>
+                  ${
+                    showW365
+                      ? `<button type="button" class="route-chip ${routeFilter === "w365" ? "active" : ""}" data-globe-route="w365" role="tab" aria-selected="${routeFilter === "w365"}">
+                          <span class="route-swatch" style="background:#10b981;"></span>W365 / Azure
+                        </button>`
+                      : ""
+                  }
+                  ${
+                    showCitrix
+                      ? `<button type="button" class="route-chip ${routeFilter === "citrix" ? "active" : ""}" data-globe-route="citrix" role="tab" aria-selected="${routeFilter === "citrix"}">
+                          <span class="route-swatch" style="background:#3b82f6;"></span>Citrix Gateway
+                        </button>`
+                      : ""
+                  }
+                  ${
+                    hostPop
+                      ? `<button type="button" class="route-chip ${routeFilter === "host" ? "active" : ""}" data-globe-route="host" role="tab" aria-selected="${routeFilter === "host"}">
+                          <span class="route-swatch" style="background:#f59e0b;"></span>+ Cloud PC Host
+                        </button>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
         </div>
       </div>
 
       <div class="globe-split">
-        <div class="globe-viewport" id="globe-viewport" role="img" aria-label="Interactive 3D globe displaying network paths from your location to Azure and Citrix PoPs">
+        <div class="globe-viewport" id="globe-viewport" role="img" aria-label="Interactive 3D globe displaying network paths from your location to Cloud PC PoPs">
           <canvas id="globe-canvas"></canvas>
 
           <div class="globe-zoom-controls" aria-label="Globe camera controls">
@@ -416,8 +442,8 @@ export function renderPopGlobePanel(
           </div>
 
           <div class="globe-legend">
-            <span class="legend-item"><span class="legend-dot" style="background:#10b981;"></span>W365 / Azure</span>
-            <span class="legend-item"><span class="legend-dot" style="background:#38bdf8;"></span>Citrix Gateway</span>
+            ${showW365 ? `<span class="legend-item"><span class="legend-dot" style="background:#10b981;"></span>W365 / Azure</span>` : ""}
+            ${showCitrix ? `<span class="legend-item"><span class="legend-dot" style="background:#38bdf8;"></span>Citrix Gateway</span>` : ""}
             ${
               hostPop
                 ? `<span class="legend-item"><span class="legend-dot" style="background:#f59e0b;"></span>Cloud PC / VDA</span>`
@@ -441,49 +467,57 @@ export function renderPopGlobePanel(
             </div>
           </button>
 
-          <button type="button" class="pop-card ${activeFocusNode === "w365" ? "active" : ""}" data-globe-focus="w365">
-            <div class="pop-card-head">
-              <span class="pop-card-title">Windows 365 / Azure PoP</span>
-              <span class="pop-badge azure">${escapeHtml(w365Afd?.code ?? w365Gw?.code ?? "AZURE")}</span>
-            </div>
-            <div class="pop-card-sub">${escapeHtml(w365Sub)}</div>
-            <div class="pop-rows">
-              <div class="pop-row">
-                <span class="pop-row-key">Measured RTT</span>
-                <span class="pop-row-val mono">${escapeHtml(formatMs(w365Primary?.latencyMs))}</span>
-              </div>
-              <div class="pop-row">
-                <span class="pop-row-key">Great-Circle Distance</span>
-                <span class="pop-row-val mono">${escapeHtml(formatDistance(w365Primary?.distanceKm))}</span>
-              </div>
-            </div>
-          </button>
+          ${
+            showW365
+              ? `<button type="button" class="pop-card ${activeFocusNode === "w365" ? "active" : ""}" data-globe-focus="w365">
+                  <div class="pop-card-head">
+                    <span class="pop-card-title">Windows 365 / Azure PoP</span>
+                    <span class="pop-badge azure">${escapeHtml(w365Afd?.code ?? w365Gw?.code ?? "AZURE")}</span>
+                  </div>
+                  <div class="pop-card-sub">${escapeHtml(w365Sub)}</div>
+                  <div class="pop-rows">
+                    <div class="pop-row">
+                      <span class="pop-row-key">Measured RTT</span>
+                      <span class="pop-row-val mono">${escapeHtml(formatMs(w365Primary?.latencyMs))}</span>
+                    </div>
+                    <div class="pop-row">
+                      <span class="pop-row-key">Great-Circle Distance</span>
+                      <span class="pop-row-val mono">${escapeHtml(formatDistance(w365Primary?.distanceKm))}</span>
+                    </div>
+                  </div>
+                </button>`
+              : ""
+          }
 
-          <button type="button" class="pop-card ${activeFocusNode === "citrix" ? "active" : ""}" data-globe-focus="citrix">
-            <div class="pop-card-head">
-              <span class="pop-card-title">Citrix Gateway Service PoP</span>
-              <span class="pop-badge citrix">${escapeHtml(ctxVendorBadge)}</span>
-            </div>
-            <div class="pop-card-sub">${escapeHtml(ctxSub)}</div>
-            <div class="pop-rows">
-              <div class="pop-row">
-                <span class="pop-row-key">Measured RTT</span>
-                <span class="pop-row-val mono">${escapeHtml(formatMs(ctxPop?.latencyMs))}</span>
-              </div>
-              <div class="pop-row">
-                <span class="pop-row-key">Great-Circle Distance</span>
-                <span class="pop-row-val mono">${escapeHtml(formatDistance(ctxPop?.distanceKm))}</span>
-              </div>
-              ${
-                ctxScPop && ctxScPop.code !== ctxPop?.code
-                  ? `<div class="pop-row">
-                      <span class="pop-row-key">Service Continuity PoP</span>
-                      <span class="pop-row-val mono">${escapeHtml(ctxScPop.city ?? ctxScPop.code)}</span>
-                    </div>`
-                  : ""
-              }
-            </div>
-          </button>
+          ${
+            showCitrix
+              ? `<button type="button" class="pop-card ${activeFocusNode === "citrix" ? "active" : ""}" data-globe-focus="citrix">
+                  <div class="pop-card-head">
+                    <span class="pop-card-title">Citrix Gateway Service PoP</span>
+                    <span class="pop-badge citrix">${escapeHtml(ctxVendorBadge)}</span>
+                  </div>
+                  <div class="pop-card-sub">${escapeHtml(ctxSub)}</div>
+                  <div class="pop-rows">
+                    <div class="pop-row">
+                      <span class="pop-row-key">Measured RTT</span>
+                      <span class="pop-row-val mono">${escapeHtml(formatMs(ctxPop?.latencyMs))}</span>
+                    </div>
+                    <div class="pop-row">
+                      <span class="pop-row-key">Great-Circle Distance</span>
+                      <span class="pop-row-val mono">${escapeHtml(formatDistance(ctxPop?.distanceKm))}</span>
+                    </div>
+                    ${
+                      ctxScPop && ctxScPop.code !== ctxPop?.code
+                        ? `<div class="pop-row">
+                            <span class="pop-row-key">Service Continuity PoP</span>
+                            <span class="pop-row-val mono">${escapeHtml(ctxScPop.city ?? ctxScPop.code)}</span>
+                          </div>`
+                        : ""
+                    }
+                  </div>
+                </button>`
+              : ""
+          }
 
           ${
             hostPop
@@ -517,21 +551,29 @@ export function renderPopGlobePanel(
         </div>
       </div>
 
-      <div class="efficiency-ribbon" aria-label="Speed-of-Light vs Measured RTT Efficiency Meter">
-        ${renderEfficiencyCol(
-          "Speed-of-Light Efficiency — Azure W365",
-          "#10b981",
-          "var(--accent-border)",
-          w365Eff,
-          "Run a check to compare physical fiber speed-of-light RTT vs measured W365 latency.",
-        )}
-        ${renderEfficiencyCol(
-          "Speed-of-Light Efficiency — Citrix Gateway",
-          "#3b82f6",
-          "var(--info-soft)",
-          ctxEff,
-          "Run a check to compare physical fiber speed-of-light RTT vs measured Citrix PoP latency.",
-        )}
+      <div class="efficiency-ribbon${efficiencyColCount <= 1 ? " single-col" : ""}" aria-label="Speed-of-Light vs Measured RTT Efficiency Meter">
+        ${
+          showW365
+            ? renderEfficiencyCol(
+                "Speed-of-Light Efficiency — Azure W365",
+                "#10b981",
+                "var(--accent-border)",
+                w365Eff,
+                "Run a check to compare physical fiber speed-of-light RTT vs measured W365 latency.",
+              )
+            : ""
+        }
+        ${
+          showCitrix
+            ? renderEfficiencyCol(
+                "Speed-of-Light Efficiency — Citrix Gateway",
+                "#3b82f6",
+                "var(--info-soft)",
+                ctxEff,
+                "Run a check to compare physical fiber speed-of-light RTT vs measured Citrix PoP latency.",
+              )
+            : ""
+        }
       </div>
     </section>
   `;

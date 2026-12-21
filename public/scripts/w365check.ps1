@@ -27,8 +27,8 @@
 param(
   [string]$Session = "",
   [string]$Token = "",
-  [ValidateSet("All", "W365", "Citrix")]
-  [string]$Profile = "All",
+  [ValidateSet("Citrix", "W365", "All")]
+  [string]$Profile = "Citrix",
   [string[]]$Plugins = @("zoom", "teams"),
   [string]$WorkspaceFqdn = "",
   [string]$NetScalerFqdn = "",

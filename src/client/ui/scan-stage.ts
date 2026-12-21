@@ -18,29 +18,41 @@ function escapeHtml(s: string): string {
 }
 
 export function createInitialScanStages(profile: "all" | "w365" | "citrix"): ScanStageItem[] {
-  return [
+  const stages: ScanStageItem[] = [
     { id: "edge", label: "Edge & Geo", status: "running", metric: "Locating..." },
     { id: "speed", label: "Speed & Jitter", status: "running", metric: "10 RTT probes" },
-    { id: "pops", label: "PoP Discovery", status: "running", metric: "DoH + AFD" },
     {
-      id: "w365",
-      label: "W365 Endpoints",
-      status: profile === "citrix" ? "skipped" : "running",
-      metric: profile === "citrix" ? "Skipped" : "Probing...",
-    },
-    {
-      id: "citrix",
-      label: "Citrix PoPs",
-      status: profile === "w365" ? "skipped" : "running",
-      metric: profile === "w365" ? "Skipped" : "Probing...",
-    },
-    {
-      id: "webrtc",
-      label: "WebRTC STUN",
-      status: profile === "w365" ? "skipped" : "running",
-      metric: profile === "w365" ? "Skipped" : "ICE gather...",
+      id: "pops",
+      label: "PoP Discovery",
+      status: "running",
+      metric: profile === "citrix" ? "DoH CNAME" : "DoH + AFD",
     },
   ];
+  if (profile !== "citrix") {
+    stages.push({
+      id: "w365",
+      label: "W365 Endpoints",
+      status: "running",
+      metric: "Probing...",
+    });
+  }
+  if (profile !== "w365") {
+    stages.push(
+      {
+        id: "citrix",
+        label: "Citrix PoPs",
+        status: "running",
+        metric: "Probing...",
+      },
+      {
+        id: "webrtc",
+        label: "WebRTC STUN",
+        status: "running",
+        metric: "ICE gather...",
+      },
+    );
+  }
+  return stages;
 }
 
 export function renderLiveScanStage(
@@ -66,7 +78,7 @@ export function renderLiveScanStage(
         <span class="scan-stage-meta mono">${doneCount}/${activeStages.length} stages complete</span>
       </div>
 
-      <div class="scan-tray" role="list">
+      <div class="scan-tray" style="--stage-count:${stages.length};" role="list">
         ${stages
           .map((s) => {
             const cls =

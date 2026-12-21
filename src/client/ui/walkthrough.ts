@@ -56,15 +56,15 @@ export const WALKTHROUGH_STEPS: readonly WalkthroughStep[] = [
     selector: '[data-tour-target="launch"]',
     preferredPlacement: "bottom",
     title: "Pick a target & start a browser scan",
-    body: "Choose Windows 365, Citrix HDX Plus, or both—and optionally enter your company's Workspace or NetScaler FQDN. Click Start Connection Check to test latency, speed, WebRTC NAT, and reachability directly from your device.",
+    body: "Choose Citrix HDX Plus (default) or Windows 365 Native—and for Citrix, optionally enter your company's Workspace or NetScaler FQDN. Click Start Connection Check to test latency, speed, and reachability directly from your device.",
     badge: "Zero install · Zero sign-in",
   },
   {
     id: "verdict",
     selector: '[data-tour-target="verdict"]',
     preferredPlacement: "bottom",
-    title: "Read your verdict & filter by lane",
-    body: "Check your readiness score, Edge RTT, download throughput, and NAT type at a glance. Click either lane on the Dual-Lane Transport Schematic to filter the Endpoint Diagnostics table below, or click any row for IT remediation details.",
+    title: "Read your verdict & filter checks",
+    body: "Check your readiness score, Edge RTT, and download throughput at a glance. Click any hop on the Transport Schematic to filter the Endpoint Diagnostics table below, or click any row for IT remediation details.",
     badge: "Interactive path schematic",
   },
   {

@@ -3532,7 +3532,7 @@ dialog.deep-scan-dialog {
   border: 1px solid var(--border);
   border-radius: 8px;
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--stage-count, 5), minmax(0, 1fr));
   overflow: hidden;
 }
 
@@ -3969,6 +3969,10 @@ dialog.deep-scan-dialog {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
+}
+
+.efficiency-ribbon.single-col {
+  grid-template-columns: 1fr;
 }
 
 .eff-col {

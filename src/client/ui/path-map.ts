@@ -1,4 +1,4 @@
-import type { AnalysisResult, ScanReport } from "../../shared/types";
+import type { AnalysisResult, ProtocolProfile, ScanReport } from "../../shared/types";
 import { hasDeepLocalData } from "./deep-scan-panel";
 
 function escapeHtml(s: string): string {
@@ -69,6 +69,7 @@ interface MetricCellSpec {
 function buildMetricsCells(
   report: ScanReport | null,
   analysis: AnalysisResult | null,
+  effectiveProfile: ProtocolProfile,
 ): MetricCellSpec[] {
   const scoreNum = finiteOrNull(analysis?.overallScore);
   const verdictCls = safeStatusClass(analysis?.overallVerdict);
@@ -178,9 +179,22 @@ function buildMetricsCells(
 
   const rttNum = finiteOrNull(report?.speed?.edgeRttMs);
   const bwNum = finiteOrNull(report?.speed?.downloadMbps);
+  const jitterNum = finiteOrNull(report?.speed?.jitterMs);
   const rttText = rttNum !== null ? `${rttNum}` : "--";
   const bwText = bwNum !== null ? `${bwNum}` : "--";
+  const jitterText = jitterNum !== null ? `${jitterNum}` : "--";
   const natText = formatNatShort(report?.webrtc?.natType);
+
+  const fourthCell: MetricCellSpec =
+    effectiveProfile === "w365" && !report?.webrtc
+      ? {
+          label: "Jitter",
+          valueHtml: `<div class="metric-value">${escapeHtml(jitterText)} <span class="metric-unit">ms</span></div>`,
+        }
+      : {
+          label: "NAT Type",
+          valueHtml: `<div class="metric-value" style="font-size:16px;">${escapeHtml(natText)}</div>`,
+        };
 
   return [
     scoreCell,
@@ -192,10 +206,7 @@ function buildMetricsCells(
       label: "Download Speed",
       valueHtml: `<div class="metric-value">${escapeHtml(bwText)} <span class="metric-unit">Mbps</span></div>`,
     },
-    {
-      label: "NAT Type",
-      valueHtml: `<div class="metric-value" style="font-size:16px;">${escapeHtml(natText)}</div>`,
-    },
+    fourthCell,
   ];
 }
 
@@ -203,7 +214,23 @@ export function renderVerdictAndSchematic(
   report: ScanReport | null,
   analysis: AnalysisResult | null,
   isRunning: boolean,
+  activeProfile: ProtocolProfile = "citrix",
 ): string {
+  const effectiveProfile: ProtocolProfile = report?.context.profile ?? activeProfile;
+  const hasW365Checks = Boolean(report?.checks.some((c) => !c.hostOnly && c.category === "w365_native"));
+  const hasCitrixChecks = Boolean(
+    report?.checks.some(
+      (c) =>
+        !c.hostOnly &&
+        (c.category === "citrix_gateway" ||
+          c.category === "citrix_hdx_direct" ||
+          c.category === "citrix_custom"),
+    ),
+  );
+  const showW365 = effectiveProfile === "all" || effectiveProfile === "w365" || hasW365Checks;
+  const showCitrix = effectiveProfile === "all" || effectiveProfile === "citrix" || hasCitrixChecks;
+  const isDualLane = showW365 && showCitrix;
+
   const pathMtuNum = finiteOrNull(report?.localClient?.pathMtu);
   const deepPresent = hasDeepLocalData(report);
 
@@ -217,7 +244,11 @@ export function renderVerdictAndSchematic(
     ? "Running client-side connectivity checks..."
     : analysis
       ? analysis.headline
-      : "Ready to verify your Cloud PC connection";
+      : effectiveProfile === "w365"
+        ? "Ready to verify your Windows 365 Native path"
+        : effectiveProfile === "citrix"
+          ? "Ready to verify your Citrix Gateway & HDX path"
+          : "Ready to verify your Cloud PC connection";
 
   const w365Status = safeStatusClass(analysis?.w365Verdict.status) || "not_tested";
   const ctxStatus = safeStatusClass(analysis?.citrixVerdict.status) || "not_tested";
@@ -297,10 +328,15 @@ export function renderVerdictAndSchematic(
         </p>`
       : "";
 
-  const metricCells = buildMetricsCells(report, analysis);
+  const metricCells = buildMetricsCells(report, analysis, effectiveProfile);
+  const schematicTitle = isDualLane
+    ? "Dual-Lane Transport Schematic (click any lane to filter checks)"
+    : showW365
+      ? "Windows 365 Native Transport Schematic (click any hop to filter checks)"
+      : "Citrix Gateway Transport Schematic (click any hop to filter checks)";
 
   return `
-    <section class="verdict-sheet" data-tour-target="verdict" aria-label="Readiness summary and dual-lane connection schematic">
+    <section class="verdict-sheet" data-tour-target="verdict" aria-label="Readiness summary and connection schematic">
       <div class="verdict-top">
         <div class="verdict-summary">
           <div class="verdict-title-row">
@@ -309,14 +345,22 @@ export function renderVerdictAndSchematic(
           </div>
           ${provenanceHtml}
           <div class="verdict-badges">
-            <span class="proto-pill ${w365Status}">
-              <span class="status-dot ${w365Status}"></span>
-              Windows 365 Native: ${escapeHtml(analysis ? analysis.w365Verdict.transportLabel : "Not run yet")}
-            </span>
-            <span class="proto-pill ${ctxStatus}">
-              <span class="status-dot ${ctxStatus}"></span>
-              Citrix Rendezvous &amp; HDX: ${escapeHtml(analysis ? analysis.citrixVerdict.transportLabel : "Not run yet")}
-            </span>
+            ${
+              showCitrix
+                ? `<span class="proto-pill ${ctxStatus}">
+                    <span class="status-dot ${ctxStatus}"></span>
+                    Citrix Rendezvous &amp; HDX: ${escapeHtml(analysis ? analysis.citrixVerdict.transportLabel : "Not run yet")}
+                  </span>`
+                : ""
+            }
+            ${
+              showW365
+                ? `<span class="proto-pill ${w365Status}">
+                    <span class="status-dot ${w365Status}"></span>
+                    Windows 365 Native: ${escapeHtml(analysis ? analysis.w365Verdict.transportLabel : "Not run yet")}
+                  </span>`
+                : ""
+            }
             ${
               analysis?.customNetScalerVerdict
                 ? `<span class="proto-pill ${customStatus}">
@@ -344,7 +388,7 @@ export function renderVerdictAndSchematic(
 
       <div class="schematic-wrap">
         <div class="schematic-header">
-          <span>Dual-Lane Transport Schematic (click any lane to filter checks)</span>
+          <span>${escapeHtml(schematicTitle)}</span>
           <span class="mono">${pathMtuNum !== null ? `MTU ${escapeHtml(String(pathMtuNum))} · ` : ""}${escapeHtml(report?.edge?.tlsVersion ?? "TLS 1.3")}</span>
         </div>
 
@@ -368,35 +412,47 @@ export function renderVerdictAndSchematic(
             <div class="hop-sub">${escapeHtml(ispLabel)}</div>
           </button>
 
-          <div class="branch-connector" aria-hidden="true">
-            <svg viewBox="0 0 36 92" preserveAspectRatio="none">
-              <path d="M 0 46 L 18 46 L 18 22 L 36 22" fill="none" stroke="var(--border-strong)" stroke-width="1.2" />
-              <path d="M 18 46 L 18 70 L 36 70" fill="none" stroke="var(--border-strong)" stroke-width="1.2" />
-            </svg>
-          </div>
+          ${
+            isDualLane
+              ? `<div class="branch-connector" aria-hidden="true">
+                  <svg viewBox="0 0 36 92" preserveAspectRatio="none">
+                    <path d="M 0 46 L 18 46 L 18 22 L 36 22" fill="none" stroke="var(--border-strong)" stroke-width="1.2" />
+                    <path d="M 18 46 L 18 70 L 36 70" fill="none" stroke="var(--border-strong)" stroke-width="1.2" />
+                  </svg>
+                </div>`
+              : `<div class="hop-connector" aria-hidden="true"></div>`
+          }
 
           <div class="dual-lanes">
-            <button type="button" class="lane-card" data-jump-filter="w365">
-              <div class="lane-left">
-                <span class="status-dot ${w365Status === "not_tested" ? "" : w365Status}" style="margin-top:4px;"></span>
-                <div>
-                  <div class="lane-name">Windows 365 Direct Stream</div>
-                  <div class="lane-meta">${w365PopBadge ? `${escapeHtml(w365PopBadge)} · ` : ""}TCP 443 / UDP 3478 Shortpath · ${escapeHtml(w365TlsNote)}</div>
-                </div>
-              </div>
-              <span class="lane-badge ${w365Status === "not_tested" ? "idle" : w365Status}">${escapeHtml(w365MsLabel)}</span>
-            </button>
+            ${
+              showW365
+                ? `<button type="button" class="lane-card" data-jump-filter="w365">
+                    <div class="lane-left">
+                      <span class="status-dot ${w365Status === "not_tested" ? "" : w365Status}" style="margin-top:4px;"></span>
+                      <div>
+                        <div class="lane-name">Windows 365 Direct Stream</div>
+                        <div class="lane-meta">${w365PopBadge ? `${escapeHtml(w365PopBadge)} · ` : ""}TCP 443 / UDP 3478 Shortpath · ${escapeHtml(w365TlsNote)}</div>
+                      </div>
+                    </div>
+                    <span class="lane-badge ${w365Status === "not_tested" ? "idle" : w365Status}">${escapeHtml(w365MsLabel)}</span>
+                  </button>`
+                : ""
+            }
 
-            <button type="button" class="lane-card" data-jump-filter="citrix">
-              <div class="lane-left">
-                <span class="status-dot ${ctxStatus === "not_tested" ? "" : ctxStatus}" style="margin-top:4px;"></span>
-                <div>
-                  <div class="lane-name">Citrix Gateway Rendezvous &amp; HDX</div>
-                  <div class="lane-meta">${ctxPopBadge ? `${escapeHtml(ctxPopBadge)} · ` : ""}TCP+UDP 443 EDT / STUN · ${escapeHtml(ctxTlsNote)}</div>
-                </div>
-              </div>
-              <span class="lane-badge ${ctxStatus === "not_tested" ? "idle" : ctxStatus}">${escapeHtml(ctxMsLabel)}</span>
-            </button>
+            ${
+              showCitrix
+                ? `<button type="button" class="lane-card" data-jump-filter="citrix">
+                    <div class="lane-left">
+                      <span class="status-dot ${ctxStatus === "not_tested" ? "" : ctxStatus}" style="margin-top:4px;"></span>
+                      <div>
+                        <div class="lane-name">Citrix Gateway Rendezvous &amp; HDX</div>
+                        <div class="lane-meta">${ctxPopBadge ? `${escapeHtml(ctxPopBadge)} · ` : ""}TCP+UDP 443 EDT / STUN · ${escapeHtml(ctxTlsNote)}</div>
+                      </div>
+                    </div>
+                    <span class="lane-badge ${ctxStatus === "not_tested" ? "idle" : ctxStatus}">${escapeHtml(ctxMsLabel)}</span>
+                  </button>`
+                : ""
+            }
           </div>
         </div>
       </div>

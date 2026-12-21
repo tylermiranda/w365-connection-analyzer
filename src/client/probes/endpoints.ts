@@ -130,8 +130,9 @@ export async function runBrowserEndpointProbes(
   }
 
   const customSpecs: Array<Omit<EndpointSpec, "category"> & { category: "citrix_custom" }> = [];
+  const allowCustomCitrix = profile !== "w365";
 
-  if (workspaceFqdn) {
+  if (allowCustomCitrix && workspaceFqdn) {
     const valid = validateCustomFqdn(workspaceFqdn);
     if (valid.valid && valid.normalized) {
       customSpecs.push({
@@ -147,7 +148,7 @@ export async function runBrowserEndpointProbes(
     }
   }
 
-  if (netscalerFqdn) {
+  if (allowCustomCitrix && netscalerFqdn) {
     const valid = validateCustomFqdn(netscalerFqdn);
     if (valid.valid && valid.normalized) {
       customSpecs.push({

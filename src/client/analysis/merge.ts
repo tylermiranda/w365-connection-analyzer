@@ -942,9 +942,18 @@ export function buildItMarkdownSummary(
   const lines: string[] = [
     `# W365 & Citrix Connection Diagnostic Summary`,
     `- **Verdict**: ${effectiveAnalysis.headline} (${effectiveAnalysis.overallScore}/100)`,
-    `- **Windows 365 Native**: ${effectiveAnalysis.w365Verdict.headline} (${effectiveAnalysis.w365Verdict.transportLabel})`,
-    `- **Citrix Gateway & HDX**: ${effectiveAnalysis.citrixVerdict.headline} (${effectiveAnalysis.citrixVerdict.transportLabel})`,
   ];
+
+  if (effectiveAnalysis.w365Verdict.status !== "not_tested") {
+    lines.push(
+      `- **Windows 365 Native**: ${effectiveAnalysis.w365Verdict.headline} (${effectiveAnalysis.w365Verdict.transportLabel})`,
+    );
+  }
+  if (effectiveAnalysis.citrixVerdict.status !== "not_tested") {
+    lines.push(
+      `- **Citrix Gateway & HDX**: ${effectiveAnalysis.citrixVerdict.headline} (${effectiveAnalysis.citrixVerdict.transportLabel})`,
+    );
+  }
 
   if (effectiveAnalysis.customNetScalerVerdict) {
     lines.push(

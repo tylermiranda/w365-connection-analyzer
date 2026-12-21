@@ -27,6 +27,8 @@ import {
   renderDeepScanScorecard,
 } from "../src/client/ui/deep-scan-panel";
 import { renderVerdictAndSchematic } from "../src/client/ui/path-map";
+import { renderPopGlobePanel } from "../src/client/ui/pop-map-panel";
+import { createInitialScanStages } from "../src/client/ui/scan-stage";
 import {
   parseSessionUploadHash,
   renderSessionUploadDialogInner,
@@ -1199,5 +1201,108 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(doneHtml).toContain("Uploaded to Your Open Scan Session!");
     expect(doneHtml).toContain("9 checks");
     expect(doneHtml).toContain('id="btn-session-upload-view-here"');
+  });
+});
+
+describe("Single-Protocol Selector (Citrix Default vs Windows 365 Native)", () => {
+  it("defaults to Citrix HDX Plus on the front page and removes the combined W365 + Citrix selector", () => {
+    const mainSource = readFileSync(resolve(process.cwd(), "src/client/main.ts"), "utf8");
+    expect(mainSource).toContain('profile: "citrix"');
+    expect(mainSource).not.toContain('data-profile="all"');
+    expect(mainSource).toContain('data-profile="citrix"');
+    expect(mainSource).toContain('data-profile="w365"');
+    // Citrix button appears before Windows 365 Native button
+    expect(mainSource.indexOf('data-profile="citrix"')).toBeLessThan(
+      mainSource.indexOf('data-profile="w365"'),
+    );
+
+    const ps1 = readFileSync(resolve(process.cwd(), "public/scripts/w365check.ps1"), "utf8");
+    const sh = readFileSync(resolve(process.cwd(), "public/scripts/w365check.sh"), "utf8");
+    expect(ps1).toContain('[string]$Profile = "Citrix"');
+    expect(sh).toContain('PROFILE="citrix"');
+  });
+
+  it("tailors scan stages, schematic, PoP panel, and IT summary strictly to Citrix when citrix is selected", () => {
+    const stages = createInitialScanStages("citrix");
+    expect(stages.map((s) => s.id)).toEqual(["edge", "speed", "pops", "citrix", "webrtc"]);
+
+    const standbyVerdict = renderVerdictAndSchematic(null, null, false, "citrix");
+    expect(standbyVerdict).toContain("Citrix Gateway Rendezvous &amp; HDX");
+    expect(standbyVerdict).not.toContain("Windows 365 Direct Stream");
+    expect(standbyVerdict).not.toContain("Windows 365 Native:");
+    expect(standbyVerdict).not.toContain("branch-connector");
+
+    const standbyGlobe = renderPopGlobePanel(null, null, "all", null, "globe", "citrix");
+    expect(standbyGlobe).toContain("Citrix Gateway Service PoP");
+    expect(standbyGlobe).toContain("Speed-of-Light Efficiency — Citrix Gateway");
+    expect(standbyGlobe).toContain("efficiency-ribbon single-col");
+    expect(standbyGlobe).not.toContain("Windows 365 / Azure PoP");
+    expect(standbyGlobe).not.toContain("Speed-of-Light Efficiency — Azure W365");
+
+    const citrixReport: ScanReport = {
+      ...sampleReport(),
+      context: { ...sampleReport().context, profile: "citrix" },
+      checks: sampleReport().checks.filter((c) => c.category !== "w365_native"),
+    };
+    const analysis = analyzeScanReport(citrixReport);
+    expect(analysis.overallVerdict).toBe("ready");
+    expect(analysis.headline).toBe("Ready for Citrix Gateway & HDX");
+    expect(analysis.subheadline).toContain("Citrix Cloud Gateway PoPs");
+    expect(analysis.subheadline).not.toContain("Microsoft Azure");
+
+    const md = buildItMarkdownSummary(citrixReport, analysis, false);
+    expect(md).toContain("- **Citrix Gateway & HDX**:");
+    expect(md).not.toContain("- **Windows 365 Native**:");
+  });
+
+  it("tailors scan stages, schematic, PoP panel, commands, and analysis strictly to Microsoft native path when w365 is selected", () => {
+    const stages = createInitialScanStages("w365");
+    expect(stages.map((s) => s.id)).toEqual(["edge", "speed", "pops", "w365"]);
+
+    const standbyVerdict = renderVerdictAndSchematic(null, null, false, "w365");
+    expect(standbyVerdict).toContain("Windows 365 Direct Stream");
+    expect(standbyVerdict).toContain("Jitter");
+    expect(standbyVerdict).not.toContain("NAT Type");
+    expect(standbyVerdict).not.toContain("Citrix Gateway Rendezvous &amp; HDX");
+    expect(standbyVerdict).not.toContain("Citrix Rendezvous &amp; HDX:");
+
+    const standbyGlobe = renderPopGlobePanel(null, null, "all", null, "globe", "w365");
+    expect(standbyGlobe).toContain("Windows 365 / Azure PoP");
+    expect(standbyGlobe).toContain("Speed-of-Light Efficiency — Azure W365");
+    expect(standbyGlobe).toContain("efficiency-ribbon single-col");
+    expect(standbyGlobe).not.toContain("Citrix Gateway Service PoP");
+    expect(standbyGlobe).not.toContain("Speed-of-Light Efficiency — Citrix Gateway");
+
+    // Companion commands for w365 omit custom Citrix FQDNs
+    const winW365 = buildHomeOneLiner("windows", null, "w365", "ws.corp.com", "gw.corp.com");
+    expect(winW365).toContain("-Profile W365");
+    expect(winW365).not.toContain("-WorkspaceFqdn");
+    expect(winW365).not.toContain("-NetScalerFqdn");
+
+    const macW365 = buildCompanionCommand("macos", null, "w365", "ws.corp.com", "gw.corp.com");
+    expect(macW365).toContain("--profile w365");
+    expect(macW365).not.toContain("--workspace-fqdn");
+    expect(macW365).not.toContain("--netscaler-fqdn");
+
+    // Outdated Citrix Workspace app does not warn on a Windows 365 Native scan
+    const w365Report: ScanReport = {
+      ...sampleReport(),
+      context: { ...sampleReport().context, profile: "w365" },
+      webrtc: null,
+      localClient: {
+        ...sampleReport().localClient,
+        citrixWorkspaceVersion: "24.2.0.10",
+      },
+      checks: sampleReport().checks.filter((c) => c.category === "w365_native"),
+    };
+    const analysis = analyzeScanReport(w365Report);
+    expect(analysis.overallVerdict).toBe("ready");
+    expect(analysis.headline).toBe("Ready for Windows 365 Cloud PC");
+    expect(analysis.subheadline).toContain("Microsoft Azure / Windows 365 PoPs");
+    expect(analysis.priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(false);
+
+    const md = buildItMarkdownSummary(w365Report, analysis, false);
+    expect(md).toContain("- **Windows 365 Native**:");
+    expect(md).not.toContain("- **Citrix Gateway & HDX**:");
   });
 });

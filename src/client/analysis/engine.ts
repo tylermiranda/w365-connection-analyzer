@@ -312,7 +312,7 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     });
   }
 
-  if (report.localClient?.citrixWorkspaceVersion) {
+  if (profile !== "w365" && report.localClient?.citrixWorkspaceVersion) {
     const parsedCwa = parseYearMonthVersion(report.localClient.citrixWorkspaceVersion);
     const isMac = /mac|darwin/i.test(report.localClient.osName ?? "");
     const minReq = isMac ? 2411 : 2409;
@@ -419,7 +419,11 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
 
   const subheadline =
     overallVerdict === "ready"
-      ? "Low-latency path verified to Microsoft Azure and Citrix Cloud PoPs with no blocking errors."
+      ? profile === "citrix"
+        ? "Low-latency path verified to Citrix Cloud Gateway PoPs with no blocking errors."
+        : profile === "w365"
+          ? "Low-latency path verified to Microsoft Azure / Windows 365 PoPs with no blocking errors."
+          : "Low-latency path verified to Microsoft Azure and Citrix Cloud PoPs with no blocking errors."
       : overallVerdict === "blocked"
         ? "One or more mandatory endpoints failed reachability checks. Review priority fixes below."
         : "You can sign in, though fixing the warnings below will improve audio, video, and cursor smoothness.";

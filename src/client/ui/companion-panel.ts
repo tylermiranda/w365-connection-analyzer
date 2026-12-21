@@ -85,7 +85,7 @@ function sanitizeSessionForCommand(
 }
 
 function safeProfileArg(profile: ProtocolProfile): ProtocolProfile {
-  return profile === "w365" || profile === "citrix" ? profile : "all";
+  return profile === "w365" || profile === "all" ? profile : "citrix";
 }
 
 export function buildCompanionCommand(
@@ -100,8 +100,8 @@ export function buildCompanionCommand(
   const pluginsArg = formatPluginsCliArg(selectedPlugins);
   const safeProfile = safeProfileArg(profile);
   const safeSession = sanitizeSessionForCommand(session);
-  const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
-  const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
+  const safeWs = safeProfile === "w365" ? "" : sanitizeFqdnForCommand(workspaceFqdn);
+  const safeNs = safeProfile === "w365" ? "" : sanitizeFqdnForCommand(netscalerFqdn);
 
   if (osTab === "windows" || osTab === "host") {
     const parts = [
@@ -169,8 +169,8 @@ export function buildHomeOneLiner(
   const pluginsArg = formatPluginsCliArg(selectedPlugins);
   const safeProfile = safeProfileArg(profile);
   const safeSession = sanitizeSessionForCommand(session);
-  const safeWs = sanitizeFqdnForCommand(workspaceFqdn);
-  const safeNs = sanitizeFqdnForCommand(netscalerFqdn);
+  const safeWs = safeProfile === "w365" ? "" : sanitizeFqdnForCommand(workspaceFqdn);
+  const safeNs = safeProfile === "w365" ? "" : sanitizeFqdnForCommand(netscalerFqdn);
 
   if (osTab === "windows" || osTab === "host") {
     const parts = [
@@ -309,7 +309,11 @@ export function renderCompanionCard(
 
   const introCopy = isHost
     ? `Run inside your Windows 365 Cloud PC or Citrix VDA using the same 15-minute token. Runs only ${profileDisplayLabel(profile)} host checks & selected VDI plugins without overwriting your local device results.`
-    : "Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, client versions, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs.";
+    : profile === "w365"
+      ? "Tests raw UDP 3478 (W365 Shortpath), TLS inspection, MTU, Windows App version, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs."
+      : profile === "citrix"
+        ? "Tests raw UDP 443 DTLS (Citrix EDT), HDX Direct STUN/NAT, TLS inspection, MTU, Citrix Workspace version, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs."
+        : "Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, client versions, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs.";
 
   const cmdPrompt = isHost
     ? `Paste into PowerShell inside your Cloud PC / VDA. Uses the same 15-min token to merge host results live${state.session ? " (token included)" : ""}.`
