@@ -1720,6 +1720,19 @@ dialog.deep-scan-dialog {
   font-weight: 600;
 }
 
+.deep-scan-host-fallback-note {
+  margin: 8px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.deep-scan-host-fallback-note strong {
+  color: var(--ink);
+}
+
 .deep-scan-disclosures {
   display: flex;
   flex-direction: column;

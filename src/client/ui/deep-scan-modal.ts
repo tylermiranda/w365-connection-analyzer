@@ -188,7 +188,11 @@ export function renderDeepScanDialogInner(
       </summary>
       <div class="deep-scan-disclosure-body">
         <p class="corp-upload-copy">
-          Corporate proxies, Zscaler rules, or Cloud PC / VDA egress policies may block <code class="mono">w365check.tylermiranda.com</code> from PowerShell. If auto-upload fails, the script prints a direct <strong>browser upload URL</strong> for this session—or you can run offline and import manually:
+          ${
+            isHost
+              ? `Corporate proxies, Zscaler rules, or Cloud PC / VDA egress policies may block PowerShell uploads to <code class="mono">w365check.tylermiranda.com</code>. If your corporate firewall blocks the upload, you will view the results directly on the Cloud PC by following the instructions printed by the script there—or you can run offline and import/paste the JSON back here:`
+              : `Corporate proxies, Zscaler rules, or network egress policies may block <code class="mono">w365check.tylermiranda.com</code> from PowerShell. If auto-upload fails, the script prints a direct <strong>browser upload URL</strong> for this session—or you can run offline and import manually:`
+          }
         </p>
         <ol class="manual-steps-list">
           <li>
@@ -338,6 +342,10 @@ export function renderDeepScanDialogInner(
                 </div>`
               : ""
         }
+
+        <p class="deep-scan-host-fallback-note">
+          <strong>Corporate firewall blocked the upload?</strong> You'll view the results directly on your Cloud PC by following the instructions printed by the script there (or paste/import the JSON below).
+        </p>
       </div>
 
       <div class="deep-scan-disclosures">

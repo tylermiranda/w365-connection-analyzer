@@ -260,6 +260,8 @@ describe("Deep Scan 3-Step Modal Rendering", () => {
     expect(html).toContain('<details class="deep-scan-disclosure" data-disclosure="host-info">');
     expect(html).toContain('<details class="deep-scan-disclosure deep-scan-manual" data-disclosure="manual">');
     expect(html).toContain("Show exact script (w365check.ps1)");
+    expect(html).toContain("Corporate firewall blocked the upload?");
+    expect(html).toContain("view the results directly on your Cloud PC by following the instructions printed by the script");
     expect(html).toContain("Blocked by corporate firewall or want to import manually?");
     expect(html).toContain("w365check-host-results.json");
     expect(html).toContain("-NoUpload");
