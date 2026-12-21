@@ -1164,6 +1164,22 @@ describe("Cloud PC / VDA Host Mode (-HostMode Same-Token Flow)", () => {
     expect(pendingHtml).toContain("Cloud PC / VDA Host Slot");
     expect(pendingHtml).toContain("w365check-host-results.json");
     expect(pendingHtml).toContain('id="session-upload-dropzone"');
+    expect(pendingHtml).toContain('id="session-upload-paste-input"');
+    expect(pendingHtml).toContain('id="btn-session-upload-paste-view"');
+    expect(pendingHtml).toContain('id="btn-session-upload-paste-submit"');
+
+    const blockedHtml = renderSessionUploadDialogInner({
+      open: true,
+      target: parsed,
+      uploading: false,
+      fileName: "w365check-host-results.json",
+      checkCount: 9,
+      uploaded: false,
+      error: "Your corporate proxy or Zscaler DLP policy blocked uploads from this machine.",
+      hasParsedFallback: true,
+    });
+    expect(blockedHtml).toContain("View Results in This Browser");
+    expect(blockedHtml).toContain("Zscaler DLP policy blocked uploads");
 
     const doneHtml = renderSessionUploadDialogInner({
       open: true,

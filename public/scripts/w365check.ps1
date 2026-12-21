@@ -1588,8 +1588,8 @@ if (-not $NoUpload -and $hasSessionCreds) {
     Write-Host ("Auto-upload failed: " + $_.Exception.Message) -ForegroundColor Red
     Write-Host "Corporate firewalls, Zscaler, or proxies may block uploads to w365check.tylermiranda.com." -ForegroundColor Yellow
     Write-Host ""
-    Write-Host "Option 1 - Upload into your active scan session via browser:" -ForegroundColor Cyan
-    Write-Host "  Open this URL in any browser that can upload to the site and drop/select $outFile :" -ForegroundColor White
+    Write-Host "Option 1 - Upload or view results in browser (even inside this Cloud PC / VDA):" -ForegroundColor Cyan
+    Write-Host "  Open this URL in your browser, then drop/select OR paste $outFile :" -ForegroundColor White
     Write-Host "  $manualSessionUrl" -ForegroundColor Green
     Write-Host ""
     Write-Host "Option 2 - Copy JSON to clipboard & paste into your open browser tab (works even if all uploads are blocked):" -ForegroundColor Cyan

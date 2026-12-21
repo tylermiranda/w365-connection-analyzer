@@ -1912,6 +1912,63 @@ dialog.deep-scan-dialog {
   line-height: 1.45;
 }
 
+.upload-or-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--quiet);
+}
+
+.upload-or-divider::before,
+.upload-or-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.upload-paste-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upload-paste-label {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.upload-paste-textarea {
+  width: 100%;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--well);
+  color: var(--ink);
+  resize: vertical;
+}
+
+.upload-paste-textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.upload-paste-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 .deep-scan-manual {
   font-size: 12.5px;
   color: var(--muted);

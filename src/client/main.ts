@@ -2170,6 +2170,7 @@ function openSessionUploadDialog(target: SessionUploadTarget) {
     uploaded: false,
     error: null,
     hasParsedFallback: false,
+    pastedText: "",
     copiedJson: false,
   };
   try {
@@ -2188,18 +2189,17 @@ function closeSessionUploadDialog() {
   if (dlg?.open) dlg.close();
 }
 
-async function handleSessionUploadFile(file: File) {
+async function uploadSessionRawJson(rawText: string, sourceName: string) {
   const target = state.sessionUpload.target;
   if (!target || state.sessionUpload.uploading) return;
 
   state.sessionUpload.uploading = true;
-  state.sessionUpload.fileName = file.name;
+  state.sessionUpload.fileName = sourceName;
   state.sessionUpload.error = null;
   state.sessionUpload.copiedJson = false;
   syncSessionUploadDialog(false);
 
   try {
-    const rawText = await file.text();
     const parsed = parseImportedScanJson(JSON.parse(rawText));
     lastUploadedReportFallback = parsed;
     lastUploadedRawJson = rawText;
@@ -2223,34 +2223,40 @@ async function handleSessionUploadFile(file: File) {
       showToast("Uploaded to your active scan session! Return to your original tab.");
     } else if (res.ok && !contentType.includes("application/json")) {
       state.sessionUpload.error =
-        "A corporate proxy or Zscaler policy intercepted the upload response. Click 'Copy JSON for Local Tab' below, switch to your local browser tab, and click 'Paste JSON'—or click 'View Results Locally Here'.";
+        "Your corporate proxy or Zscaler policy intercepted the upload response. Click 'View Results in This Browser' below to inspect your full diagnostics right here—no upload or copy/paste out of your VDA needed.";
     } else if (res.status === 404) {
       state.sessionUpload.error =
-        "This 15-minute session expired or already completed. Click 'Copy JSON for Local Tab' to paste it into your open tab, or click 'View Results Locally Here'.";
+        "This 15-minute session expired or already completed. Click 'View Results in This Browser' below to inspect your full diagnostics right here.";
     } else if (res.status === 409) {
       state.sessionUpload.error =
-        "This slot was already uploaded for this session. Return to your original browser tab or click 'View Results Locally Here'.";
+        "This slot was already uploaded for this session. Return to your original browser tab or click 'View Results in This Browser' below.";
     } else if (res.status === 403) {
       state.sessionUpload.error =
-        "Upload was blocked (HTTP 403) — either the write token was truncated or a corporate proxy/Zscaler DLP rule blocked POST uploads. Click 'Copy JSON for Local Tab' below and use 'Paste JSON' in your local browser tab.";
+        "Upload was blocked (HTTP 403) — either the write token was truncated or a corporate proxy/Zscaler DLP rule blocked POST uploads. Click 'View Results in This Browser' below to inspect your results right here.";
     } else {
       const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
       state.sessionUpload.error =
-        errBody?.error ?? `Upload failed with HTTP ${res.status}. Use 'Copy JSON for Local Tab' or 'View Results Locally Here' below.`;
+        errBody?.error ??
+        `Upload failed with HTTP ${res.status}. Click 'View Results in This Browser' below to inspect your results right here.`;
     }
   } catch (err) {
     const isNetworkBlock =
       err instanceof TypeError ||
       (err instanceof Error && /failed to fetch|networkerror|load failed|redirect/i.test(err.message));
     state.sessionUpload.error = isNetworkBlock
-      ? "Your corporate proxy or Zscaler DLP policy blocked the upload request from this machine. Click 'Copy JSON for Local Tab' below, switch to your local browser tab, and click 'Paste JSON' (or click 'View Results Locally Here')."
+      ? "Your corporate proxy or Zscaler DLP policy blocked uploads from this machine. Click 'View Results in This Browser' below to inspect your full Cloud PC / VDA diagnostics right here—no upload or copy/paste out of your VDA required."
       : err instanceof Error
-        ? `Could not parse or upload file: ${err.message}`
-        : "Invalid JSON file or network error during upload.";
+        ? `Could not parse or upload JSON: ${err.message}`
+        : "Invalid JSON or network error during upload.";
   } finally {
     state.sessionUpload.uploading = false;
     syncSessionUploadDialog(false);
   }
+}
+
+async function handleSessionUploadFile(file: File) {
+  const rawText = await file.text();
+  await uploadSessionRawJson(rawText, file.name);
 }
 
 function syncSessionUploadDialog(ensureOpen: boolean) {
@@ -2284,12 +2290,45 @@ function syncSessionUploadDialog(ensureOpen: boolean) {
 
   dlg.querySelector("#btn-session-upload-view-here")?.addEventListener("click", () => {
     if (!lastUploadedReportFallback) return;
-    const merged = mergeReports(state.report, lastUploadedReportFallback);
-    setReport(merged);
     closeSessionUploadDialog();
-    render();
-    triggerDeepScanArrival();
-    showToast("Loaded uploaded results into this tab.");
+    applyManualImportedReport(lastUploadedReportFallback, state.sessionUpload.fileName ?? "uploaded JSON");
+  });
+
+  const pasteInput = dlg.querySelector<HTMLTextAreaElement>("#session-upload-paste-input");
+  pasteInput?.addEventListener("input", () => {
+    state.sessionUpload.pastedText = pasteInput.value;
+  });
+
+  dlg.querySelector("#btn-session-upload-paste-view")?.addEventListener("click", () => {
+    const raw = (pasteInput?.value ?? state.sessionUpload.pastedText ?? "").trim();
+    if (!raw) {
+      state.sessionUpload.error = "Paste the JSON contents from your saved report file first.";
+      syncSessionUploadDialog(false);
+      return;
+    }
+    try {
+      const parsed = parseImportedScanJson(JSON.parse(raw));
+      lastUploadedReportFallback = parsed;
+      lastUploadedRawJson = raw;
+      state.sessionUpload.hasParsedFallback = true;
+      closeSessionUploadDialog();
+      applyManualImportedReport(parsed, "pasted JSON");
+    } catch (err) {
+      state.sessionUpload.error =
+        err instanceof Error ? `Invalid JSON: ${err.message}` : "Invalid JSON format.";
+      syncSessionUploadDialog(false);
+    }
+  });
+
+  dlg.querySelector("#btn-session-upload-paste-submit")?.addEventListener("click", () => {
+    const raw = (pasteInput?.value ?? state.sessionUpload.pastedText ?? "").trim();
+    if (!raw) {
+      state.sessionUpload.error = "Paste the JSON contents from your saved report file first.";
+      syncSessionUploadDialog(false);
+      return;
+    }
+    state.sessionUpload.pastedText = raw;
+    void uploadSessionRawJson(raw, "pasted-results.json");
   });
 
   const fileInput = dlg.querySelector<HTMLInputElement>("#session-upload-file");

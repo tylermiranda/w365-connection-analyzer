@@ -13,6 +13,7 @@ export interface SessionUploadUiState {
   uploaded: boolean;
   error: string | null;
   hasParsedFallback: boolean;
+  pastedText?: string;
   copiedJson?: boolean;
 }
 
@@ -107,10 +108,29 @@ export function renderSessionUploadDialogInner(state: SessionUploadUiState): str
             </div>
           </label>
 
+          <div class="upload-or-divider" aria-hidden="true"><span>or paste JSON directly</span></div>
+
+          <div class="upload-paste-box">
+            <label for="session-upload-paste-input" class="upload-paste-label">
+              Paste <code class="mono">${escapeHtml(expectedFile)}</code> contents here (works even when Zscaler blocks uploads and copy/paste out of your VDA is restricted)
+            </label>
+            <textarea
+              id="session-upload-paste-input"
+              class="upload-paste-textarea"
+              rows="4"
+              ${state.uploading ? "disabled" : ""}
+              placeholder='{"schemaVersion":"1.0","context":...}'
+            >${escapeHtml(state.pastedText ?? "")}</textarea>
+            <div class="upload-paste-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-session-upload-paste-view" ${state.uploading ? "disabled" : ""}>View Results in This Browser</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-session-upload-paste-submit" ${state.uploading ? "disabled" : ""}>Upload to Open Session</button>
+            </div>
+          </div>
+
           ${
             state.error
               ? `<div class="corp-upload-callout" role="alert" style="margin-top:12px;">
-                  <div class="corp-upload-head"><strong>Upload could not complete</strong></div>
+                  <div class="corp-upload-head"><strong>Upload blocked or could not complete</strong></div>
                   <p class="corp-upload-copy" style="margin-bottom:0;">${escapeHtml(state.error)}</p>
                 </div>`
               : ""
@@ -119,10 +139,10 @@ export function renderSessionUploadDialogInner(state: SessionUploadUiState): str
           <div class="deep-scan-footer" style="justify-content:flex-end;">
             ${
               state.hasParsedFallback
-                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-session-upload-copy-json">${
-                    state.copiedJson ? "Copied JSON!" : "Copy JSON for Local Tab"
-                  }</button>
-                   <button type="button" class="btn btn-secondary btn-sm" id="btn-session-upload-view-here">View Results Locally Here</button>`
+                ? `<button type="button" class="btn btn-primary btn-sm" id="btn-session-upload-view-here">View Results in This Browser</button>
+                   <button type="button" class="btn btn-secondary btn-sm" id="btn-session-upload-copy-json">${
+                     state.copiedJson ? "Copied JSON!" : "Copy JSON for Local Tab"
+                   }</button>`
                 : ""
             }
             <button type="button" class="btn btn-ghost btn-sm" id="btn-session-upload-cancel">Cancel</button>
