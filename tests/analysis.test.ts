@@ -11,9 +11,14 @@ import {
 } from "../src/client/analysis/merge";
 import { sanitizeReportForExport } from "../src/client/analysis/redact";
 import { detectLatencySpikes } from "../src/client/probes/network";
-import { buildHomeOneLiner, renderCompanionCard } from "../src/client/ui/companion-panel";
+import {
+  buildCompanionCommand,
+  buildHomeOneLiner,
+  renderCompanionCard,
+} from "../src/client/ui/companion-panel";
+import { DOC_LINKS } from "../src/client/config";
 import { validateCustomFqdn } from "../src/shared/fqdn";
-import type { ScanReport } from "../src/shared/types";
+import { DEFAULT_ENABLED_PLUGINS, type ScanReport } from "../src/shared/types";
 
 function sampleReport(): ScanReport {
   return {
@@ -293,6 +298,7 @@ describe("Companion Script Panel UX", () => {
     const html = renderCompanionCard(
       {
         osTab: "windows",
+        selectedPlugins: [...DEFAULT_ENABLED_PLUGINS],
         session,
         polling: false,
         mergedNotice: null,
@@ -307,5 +313,121 @@ describe("Companion Script Panel UX", () => {
     expect(html).toContain(`id="companion-cmd-text">${winOneLiner.replace("-Profile Citrix", "-Profile All").replace(" -WorkspaceFqdn ws.corp.com -NetScalerFqdn gw.corp.com", "")}</code>`);
     expect(html).toContain("Download &amp; verify first (managed / corporate PCs)");
     expect(html).toContain(`id="companion-manual-cmd-text"`);
+    expect(html).toContain(`data-plugin-toggle="zoom" checked`);
+    expect(html).toContain(`data-plugin-toggle="teams" checked`);
+    expect(html).toContain(`data-plugin-toggle="webex" `);
+    expect(html).not.toContain(`data-plugin-toggle="webex" checked`);
+    expect(html).not.toContain(`data-plugin-toggle="remotedx" checked`);
+  });
+
+  it("emits -Plugins / --plugins flags only when diverging from default (zoom,teams) or none", () => {
+    // Default omits redundant flag
+    const winDefault = buildHomeOneLiner("windows", null, "all", "", "", ["zoom", "teams"]);
+    expect(winDefault).not.toContain("-Plugins");
+
+    // Opt-in plugins added in canonical order
+    const winWithWebex = buildCompanionCommand("windows", null, "all", "", "", [
+      "webex",
+      "zoom",
+      "teams",
+    ]);
+    expect(winWithWebex).toContain("-Plugins zoom,teams,webex");
+
+    const macAll = buildHomeOneLiner("macos", null, "citrix", "", "", [
+      "remotedx",
+      "webex",
+      "teams",
+      "zoom",
+    ]);
+    expect(macAll).toContain("--plugins zoom,teams,webex,remotedx");
+
+    // Empty selection emits explicit none
+    const winNone = buildHomeOneLiner("windows", null, "all", "", "", []);
+    expect(winNone).toContain("-Plugins none");
+    const macNone = buildCompanionCommand("macos", null, "all", "", "", []);
+    expect(macNone).toContain("--plugins none");
+  });
+});
+
+describe("Optional VDI Plugin Scoring, HostMode Isolation & Export", () => {
+  it("applies soft warning nudge for missing enabled plugin without blocking readiness", () => {
+    const r = sampleReport();
+    r.checks.push({
+      id: "L-PLUGIN-ZOOM",
+      origin: "local_script",
+      category: "client_host",
+      name: "Zoom VDI Plugin",
+      target: "ZoomVDIUniversalPlugin / Registry",
+      protocol: "VDI Plugin",
+      status: "warn",
+      latencyMs: 0,
+      tlsInspection: "not_applicable",
+      summary: "Zoom VDI Plugin not detected on this Windows endpoint.",
+      remediation: "Install the Zoom VDI Universal Plugin.",
+      softCheck: true,
+    });
+    const analysis = analyzeScanReport(r);
+    expect(analysis.overallScore).toBe(96);
+    expect(analysis.overallVerdict).toBe("ready");
+    const act = analysis.priorityActions.find((a) => a.id === "ACT-L-PLUGIN-ZOOM");
+    expect(act?.severity).toBe("warn");
+    expect(act?.docUrl).toBe(DOC_LINKS.zoomVdi);
+  });
+
+  it("applies zero penalty and no warning card for informational macOS W365-only RemoteDX row", () => {
+    const r = sampleReport();
+    r.checks.push({
+      id: "L-PLUGIN-REMOTEDX",
+      origin: "local_script",
+      category: "client_host",
+      name: "ControlUp RemoteDX Plugin",
+      target: "macOS Support Matrix",
+      protocol: "VDI Plugin",
+      status: "info",
+      latencyMs: 0,
+      tlsInspection: "not_applicable",
+      summary: "ControlUp RemoteDX has no native macOS plugin for Windows 365 / AVD.",
+      softCheck: true,
+    });
+    const analysis = analyzeScanReport(r);
+    expect(analysis.overallScore).toBe(100);
+    expect(analysis.priorityActions.some((a) => a.id === "ACT-L-PLUGIN-REMOTEDX")).toBe(false);
+  });
+
+  it("isolates -HostMode plugin warnings from laptop score and includes plugins in redacted export", () => {
+    const r = sampleReport();
+    r.localClient = {
+      ...r.localClient,
+      plugins: {
+        zoom: { enabled: true, installed: true, version: "6.2.10", detail: "Found on CORP-LT-402" },
+        teams: { enabled: true, installed: false, stagingReady: true, detail: "Ready for on-demand MSIX" },
+      },
+    };
+    r.checks.push({
+      id: "C-PLUGIN-TEAMS-SLIMCORE",
+      origin: "host_script",
+      category: "client_host",
+      name: "Teams SlimCore Host & VDA Channels",
+      target: "MSTeams / IsWVDEnvironment / VCPolicies",
+      protocol: "VDI Host",
+      status: "warn",
+      latencyMs: 0,
+      tlsInspection: "not_applicable",
+      summary: "Citrix VirtualChannelWhiteList missing: MSTEAMS, MSTEAM1, MSTEAM2.",
+      softCheck: true,
+      hostOnly: true,
+    });
+
+    const analysis = analyzeScanReport(r);
+    expect(analysis.overallScore).toBe(100);
+    const hostAct = analysis.priorityActions.find((a) => a.id === "ACT-C-PLUGIN-TEAMS-SLIMCORE");
+    expect(hostAct?.title).toContain("[Cloud PC / VDA Host]");
+    expect(hostAct?.docUrl).toBe(DOC_LINKS.teamsSlimCore);
+
+    const safe = sanitizeReportForExport(r, true);
+    expect(safe.localClient?.plugins?.zoom?.detail).toBe("Found on [REDACTED-HOST]");
+
+    const md = buildItMarkdownSummary(r, analysis, true);
+    expect(md).toContain("- **VDI Plugins**: Zoom VDI: v6.2.10 | Teams SlimCore: Ready (on-demand MSIX)");
   });
 });

@@ -15,6 +15,7 @@ set -euo pipefail
 SESSION=""
 TOKEN=""
 PROFILE="all"
+PLUGINS="zoom,teams"
 WORKSPACE_FQDN=""
 NETSCALER_FQDN=""
 NO_UPLOAD="0"
@@ -26,13 +27,14 @@ while [[ $# -gt 0 ]]; do
     --session) SESSION="${2:-}"; shift 2 ;;
     --token) TOKEN="${2:-}"; shift 2 ;;
     --profile) PROFILE="$(printf '%s' "${2:-all}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
+    --plugins) PLUGINS="$(printf '%s' "${2:-zoom,teams}" | tr '[:upper:]' '[:lower:]')"; shift 2 ;;
     --workspace-fqdn) WORKSPACE_FQDN="${2:-}"; shift 2 ;;
     --netscaler-fqdn) NETSCALER_FQDN="${2:-}"; shift 2 ;;
     --no-upload) NO_UPLOAD="1"; shift ;;
     --dry-run-json) DRY_RUN_JSON="1"; NO_UPLOAD="1"; shift ;;
     --api-base) API_BASE="${2:-$API_BASE}"; shift 2 ;;
     -h|--help)
-      echo "Usage: bash w365check.sh [--session ID --token TOK] [--profile all|w365|citrix] [--workspace-fqdn FQDN] [--netscaler-fqdn FQDN] [--no-upload] [--dry-run-json]"
+      echo "Usage: bash w365check.sh [--session ID --token TOK] [--profile all|w365|citrix] [--plugins zoom,teams|all|none] [--workspace-fqdn FQDN] [--netscaler-fqdn FQDN] [--no-upload] [--dry-run-json]"
       exit 0
       ;;
     *) shift ;;
@@ -46,13 +48,50 @@ fi
 
 OUT_FILE="w365check-results.json"
 
-python3 - "$PROFILE" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
-import datetime, json, os, platform, re, shutil, socket, ssl, struct, subprocess, sys, time
+python3 - "$PROFILE" "$PLUGINS" "$WORKSPACE_FQDN" "$NETSCALER_FQDN" "$DRY_RUN_JSON" "$OUT_FILE" <<'PYEOF'
+import datetime, glob, json, os, platform, re, shutil, socket, ssl, struct, subprocess, sys, time
 
-profile, workspace_fqdn, netscaler_fqdn, dry_run_flag, out_file = sys.argv[1:6]
+profile, raw_plugins, workspace_fqdn, netscaler_fqdn, dry_run_flag, out_file = sys.argv[1:7]
 dry_run = dry_run_flag == "1"
 started_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 checks = []
+plugin_telemetry = {}
+teams_opt_ready = None
+
+CANONICAL_PLUGINS = ("zoom", "teams", "webex", "remotedx")
+
+def resolve_plugins(raw):
+    tokens = [t.strip().lower() for t in (raw or "").split(",") if t.strip()]
+    if "none" in tokens:
+        return []
+    if "all" in tokens:
+        return list(CANONICAL_PLUGINS)
+    return [p for p in CANONICAL_PLUGINS if p in tokens]
+
+enabled_plugins = resolve_plugins(raw_plugins)
+
+def version_at_least(actual, minimum):
+    if not actual or not minimum:
+        return False
+    a = [int(x) for x in re.findall(r"\d+", actual)]
+    m = [int(x) for x in re.findall(r"\d+", minimum)]
+    if not a or not m:
+        return False
+    n = max(len(a), len(m))
+    a += [0] * (n - len(a))
+    m += [0] * (n - len(m))
+    return a >= m
+
+def read_plist_version(plist_path):
+    if not plist_path or not os.path.exists(plist_path):
+        return None
+    try:
+        return subprocess.check_output(
+            ["defaults", "read", plist_path, "CFBundleShortVersionString"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip() or None
+    except Exception:
+        return None
 
 TRUSTED_ISSUERS = (
     "Microsoft", "DigiCert", "GlobalSign", "Sectigo", "Entrust",
@@ -219,26 +258,199 @@ def probe_dtls_udp443(cid, category, name, host, remediation):
 os_name = f"{platform.system()} {platform.release()}"
 hostname = socket.gethostname()
 win_app_ver = None
+win_app_is_mas = False
 cwa_ver = None
 proxy_configured = False
 
 if platform.system() == "Darwin" and not dry_run:
-    for app_path, target in [
-        ("/Applications/Windows App.app/Contents/Info.plist", "win"),
-        ("/Applications/Citrix Workspace.app/Contents/Info.plist", "cwa"),
-    ]:
-        if os.path.exists(app_path):
-            try:
-                v = subprocess.check_output(["defaults", "read", app_path, "CFBundleShortVersionString"], stderr=subprocess.DEVNULL, text=True).strip()
-                if target == "win": win_app_ver = v
-                else: cwa_ver = v
-            except Exception:
-                pass
+    win_plist = "/Applications/Windows App.app/Contents/Info.plist"
+    cwa_plist = "/Applications/Citrix Workspace.app/Contents/Info.plist"
+    win_app_ver = read_plist_version(win_plist)
+    win_app_is_mas = os.path.exists("/Applications/Windows App.app/Contents/_MASReceipt/receipt")
+    cwa_ver = read_plist_version(cwa_plist)
     try:
         sc = subprocess.check_output(["scutil", "--proxy"], stderr=subprocess.DEVNULL, text=True)
         proxy_configured = ("HTTPEnable : 1" in sc) or ("ProxyAutoConfigEnable : 1" in sc)
     except Exception:
         pass
+
+def probe_macos_plugins():
+    global teams_opt_ready
+    home = os.path.expanduser("~")
+    has_win = bool(win_app_ver)
+    has_cwa = bool(cwa_ver)
+    scope_w365 = (profile == "w365") or (profile == "all" and (has_win or not has_cwa))
+    scope_citrix = (profile == "citrix") or (profile == "all" and (has_cwa or not has_win))
+
+    if "zoom" in enabled_plugins:
+        candidates = [
+            (os.path.join(home, "Library/Application Support/Citrix/PlugIns/ZoomMedia.plugin"), "~/Library/Application Support/Citrix/PlugIns/ZoomMedia.plugin"),
+            ("/Library/Application Support/Citrix/PlugIns/ZoomMedia.plugin", "/Library/Application Support/Citrix/PlugIns/ZoomMedia.plugin"),
+        ]
+        found_label = None
+        zoom_ver = None
+        for full_p, display_p in candidates:
+            if os.path.exists(full_p):
+                found_label = display_p
+                zoom_ver = read_plist_version(os.path.join(full_p, "Contents/Info.plist"))
+                break
+        if not found_label:
+            for extra in glob.glob("/Library/Application Support/ZoomVDI*") + glob.glob("/Applications/ZoomVDI*.app"):
+                found_label = extra
+                zoom_ver = read_plist_version(os.path.join(extra, "Contents/Info.plist"))
+                break
+        has_plist = any(os.path.exists(p) for p in (
+            "/Library/Preferences/us.zoom.vdi.config.plist",
+            "/Library/Managed Preferences/us.zoom.vdi.config.plist",
+        ))
+        installed = bool(found_label)
+        status = "pass" if installed else "warn"
+        v_txt = f"v{zoom_ver}" if zoom_ver else "detected"
+        summary = (
+            f"Zoom VDI Plugin ({v_txt}) found at {found_label}" + (" (managed/local plist present)." if has_plist else ".")
+            if installed
+            else "Zoom VDI Plugin bundle not detected under Citrix PlugIns or /Library/Application Support."
+        )
+        plugin_telemetry["zoom"] = {
+            "enabled": True,
+            "installed": installed,
+            "version": zoom_ver,
+            "registrations": [found_label] if found_label else [],
+            "detail": summary,
+        }
+        add_check("L-PLUGIN-ZOOM", "client_host", "Zoom VDI Plugin", found_label or "~/Library/Application Support/Citrix/PlugIns",
+                  "VDI Plugin", status, 0, summary=summary,
+                  remediation="Install the Zoom VDI Universal Plugin (.pkg) for macOS matching your Citrix Workspace or Windows App client.", soft=True)
+
+    if "teams" in enabled_plugins:
+        issues = []
+        regs = []
+        teams_plugin_plist = "/Applications/Utilities/MsTeamsVdi.Plugin.app/Contents/Info.plist"
+        teams_plugin_ver = read_plist_version(teams_plugin_plist)
+
+        if scope_w365 and (has_win or profile == "w365"):
+            if not has_win:
+                issues.append("Windows App for Mac (>= 11.3.4 standalone .pkg) not detected")
+            else:
+                if win_app_is_mas:
+                    issues.append("Windows App is the Mac App Store build (_MASReceipt present); Teams SlimCore requires the standalone .pkg installer")
+                if not version_at_least(win_app_ver, "11.3.4"):
+                    issues.append(f"Windows App v{win_app_ver} is below SlimCore minimum 11.3.4")
+                elif not win_app_is_mas:
+                    regs.append(f"Windows App v{win_app_ver} (standalone)")
+
+        if scope_citrix and (has_cwa or profile == "citrix"):
+            if not has_cwa:
+                issues.append("Citrix Workspace for Mac (>= 2508.10) not detected")
+            elif not version_at_least(cwa_ver, "2508.10"):
+                issues.append(f"Citrix Workspace v{cwa_ver} is below SlimCore Mac minimum 2508.10")
+            if not os.path.exists("/Applications/Utilities/MsTeamsVdi.Plugin.app"):
+                issues.append("MsTeamsVdi.Plugin.app missing from /Applications/Utilities")
+            elif teams_plugin_ver and not version_at_least(teams_plugin_ver, "2025.49"):
+                issues.append(f"MsTeamsVdi.Plugin.app v{teams_plugin_ver} is below minimum 2025.49")
+            else:
+                regs.append(f"MsTeamsVdi.Plugin.app {('v' + teams_plugin_ver) if teams_plugin_ver else 'installed'}")
+
+        status = "pass" if (len(issues) == 0 and len(regs) > 0) else "warn"
+        teams_opt_ready = (status == "pass")
+        summary = (
+            f"Teams SlimCore macOS prerequisites verified ({', '.join(regs)})."
+            if status == "pass"
+            else f"Teams SlimCore macOS issue(s): {'; '.join(issues) or 'No supported VDI client detected'}."
+        )
+        plugin_telemetry["teams"] = {
+            "enabled": True,
+            "installed": os.path.exists("/Applications/Utilities/MsTeamsVdi.Plugin.app") or (has_win and not win_app_is_mas),
+            "version": teams_plugin_ver or win_app_ver,
+            "registrations": regs,
+            "stagingReady": status == "pass",
+            "detail": summary,
+        }
+        add_check("L-PLUGIN-TEAMS-SLIMCORE", "client_host", "Microsoft Teams SlimCore (VDI 2.0)",
+                  "/Applications/Utilities/MsTeamsVdi.Plugin.app", "VDI Plugin", status, 0, summary=summary,
+                  remediation="For W365 use standalone Windows App for Mac 11.3.4+ (.pkg, not Mac App Store); for Citrix use CWA 2508.10+ with MsTeamsVdi.Plugin.app 2025.49+.",
+                  soft=True)
+
+    if "webex" in enabled_plugins:
+        patterns = [
+            (os.path.join(home, "Library/Application Support/Citrix/PlugIns/*[Ww]ebex*"), "~/Library/Application Support/Citrix/PlugIns"),
+            (os.path.join(home, "Library/Application Support/Citrix/PlugIns/*[Cc]isco*"), "~/Library/Application Support/Citrix/PlugIns"),
+            ("/Library/Application Support/Citrix/PlugIns/*[Ww]ebex*", "/Library/Application Support/Citrix/PlugIns"),
+            ("/Library/Application Support/Cisco/*VDI*", "/Library/Application Support/Cisco"),
+        ]
+        found_disp = None
+        webex_ver = None
+        for pat, disp_base in patterns:
+            hits = glob.glob(pat)
+            if hits:
+                found_disp = f"{disp_base}/{os.path.basename(hits[0])}"
+                webex_ver = read_plist_version(os.path.join(hits[0], "Contents/Info.plist"))
+                break
+        installed = bool(found_disp)
+        status = "pass" if installed else "warn"
+        summary = (
+            f"Webex VDI Plugin ({('v' + webex_ver) if webex_ver else 'detected'}) found at {found_disp}."
+            if installed
+            else "Cisco Webex VDI Plugin bundle not detected (standalone /Applications/Webex.app is not a VDI plugin)."
+        )
+        plugin_telemetry["webex"] = {
+            "enabled": True,
+            "installed": installed,
+            "version": webex_ver,
+            "registrations": [found_disp] if found_disp else [],
+            "detail": summary,
+        }
+        add_check("L-PLUGIN-WEBEX", "client_host", "Cisco Webex VDI Plugin",
+                  found_disp or "~/Library/Application Support/Citrix/PlugIns", "VDI Plugin", status, 0,
+                  summary=summary,
+                  remediation="Install the Cisco Webex App VDI macOS thin-client plugin (.pkg) matching your Citrix Workspace version.",
+                  soft=True)
+
+    if "remotedx" in enabled_plugins:
+        if profile == "w365" or (platform.system() == "Darwin" and not has_cwa):
+            summary = "ControlUp RemoteDX has no native macOS plugin for Windows 365 / AVD (supported on Windows for W365 and on macOS for Citrix Workspace)."
+            plugin_telemetry["remotedx"] = {
+                "enabled": True,
+                "installed": False,
+                "version": None,
+                "registrations": [],
+                "detail": summary,
+            }
+            add_check("L-PLUGIN-REMOTEDX", "client_host", "ControlUp RemoteDX Plugin",
+                      "macOS Support Matrix", "VDI Plugin", "info", 0, summary=summary, soft=True)
+        else:
+            patterns = [
+                ("/Library/Application Support/ControlUp/*", "/Library/Application Support/ControlUp"),
+                (os.path.join(home, "Library/Application Support/Citrix/Modules/*cuepux*"), "~/Library/Application Support/Citrix/Modules"),
+                (os.path.join(home, "Library/Application Support/Citrix/PlugIns/*cuepux*"), "~/Library/Application Support/Citrix/PlugIns"),
+            ]
+            found_disp = None
+            rdx_ver = None
+            for pat, disp_base in patterns:
+                hits = glob.glob(pat)
+                if hits:
+                    found_disp = f"{disp_base}/{os.path.basename(hits[0])}"
+                    rdx_ver = read_plist_version(os.path.join(hits[0], "Contents/Info.plist"))
+                    break
+            installed = bool(found_disp)
+            status = "pass" if installed else "warn"
+            summary = (
+                f"ControlUp RemoteDX ({('v' + rdx_ver) if rdx_ver else 'detected'}) found at {found_disp}."
+                if installed
+                else "ControlUp RemoteDX Citrix plugin not detected on this macOS endpoint."
+            )
+            plugin_telemetry["remotedx"] = {
+                "enabled": True,
+                "installed": installed,
+                "version": rdx_ver,
+                "registrations": [found_disp] if found_disp else [],
+                "detail": summary,
+            }
+            add_check("L-PLUGIN-REMOTEDX", "client_host", "ControlUp RemoteDX Plugin",
+                      found_disp or "/Library/Application Support/ControlUp", "VDI Plugin", status, 0,
+                      summary=summary,
+                      remediation="Install ControlUp Remote Clients (RemoteDX) for macOS Citrix Workspace (.pkg).",
+                      soft=True)
 
 stun_results = []
 nat_type = "unknown"
@@ -246,10 +458,27 @@ nat_type = "unknown"
 if dry_run:
     add_check("L-W365-SHORTPATH-UDP", "w365_native", "W365 RDP Shortpath TURN/STUN", "world.relay.avd.microsoft.com:3478", "UDP 3478", "pass", 22.0, "not_applicable", None, "Dry-run synthetic check.", soft=True)
     add_check("L-CTX-EDT-UDP443", "citrix_gateway", "Citrix Gateway EDT (DTLS UDP 443)", "global.g.nssvc.net:443", "UDP 443 (DTLS 1.2)", "pass", 24.0, "direct", "DigiCert", "Dry-run synthetic check.", soft=True)
+    for pid, cid, pname in [
+        ("zoom", "L-PLUGIN-ZOOM", "Zoom VDI Plugin"),
+        ("teams", "L-PLUGIN-TEAMS-SLIMCORE", "Microsoft Teams SlimCore (VDI 2.0)"),
+        ("webex", "L-PLUGIN-WEBEX", "Cisco Webex VDI Plugin"),
+        ("remotedx", "L-PLUGIN-REMOTEDX", "ControlUp RemoteDX Plugin"),
+    ]:
+        if pid in enabled_plugins:
+            plugin_telemetry[pid] = {
+                "enabled": True,
+                "installed": True,
+                "version": "dry-run",
+                "registrations": ["synthetic"],
+                "detail": "Dry-run synthetic plugin check.",
+            }
+            add_check(cid, "client_host", pname, "Local Plugin (Dry-Run)", "VDI Plugin", "pass", 0, summary="Dry-run synthetic plugin check.", soft=True)
     nat_type = "endpoint_independent"
 else:
     print("\nW365 & Citrix Connection Analyzer (macOS/POSIX Companion Script)")
     print("Read-only diagnostics | Zero credentials | Never collects OS username or Wi-Fi SSID\n")
+
+    probe_macos_plugins()
 
     if profile in ("all", "w365"):
         probe_tls("L-W365-RDWEB-TLS", "w365_native", "W365 Web Feed TLS & Cert", "rdweb.wvd.microsoft.com",
@@ -325,6 +554,7 @@ report = {
     "schemaVersion": "1.0",
     "context": {
         "profile": profile,
+        "enabledPlugins": enabled_plugins,
         "workspaceFqdn": workspace_fqdn,
         "netscalerFqdn": netscaler_fqdn,
         "startedAt": started_at,
@@ -346,6 +576,8 @@ report = {
         "proxyConfigured": proxy_configured,
         "windowsAppVersion": win_app_ver,
         "citrixWorkspaceVersion": cwa_ver,
+        "teamsOptimizationReady": teams_opt_ready,
+        "plugins": plugin_telemetry,
         "hostMode": False,
     },
     "checks": checks,

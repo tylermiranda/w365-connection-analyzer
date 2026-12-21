@@ -1,14 +1,38 @@
-import type { ProtocolProfile, SessionCreateResponse } from "../../shared/types";
+import {
+  ALL_PLUGIN_CHECKS,
+  DEFAULT_ENABLED_PLUGINS,
+  type PluginCheckId,
+  type ProtocolProfile,
+  type SessionCreateResponse,
+} from "../../shared/types";
+import { PLUGIN_CHECK_META } from "../config";
 import { SCRIPT_HASHES } from "../../shared/script-hashes.generated";
 
 export interface CompanionUiState {
   osTab: "windows" | "macos";
+  selectedPlugins: PluginCheckId[];
   session: SessionCreateResponse | null;
   polling: boolean;
   mergedNotice: string | null;
   showSource: boolean;
   sourceCode: string | null;
   showOneLiner: boolean;
+}
+
+export function normalizePluginSelection(selected: readonly PluginCheckId[]): PluginCheckId[] {
+  const set = new Set(selected);
+  return ALL_PLUGIN_CHECKS.filter((id) => set.has(id));
+}
+
+export function formatPluginsCliArg(selected?: readonly PluginCheckId[]): string | null {
+  if (!selected) return null;
+  const normalized = normalizePluginSelection(selected);
+  if (normalized.length === 0) return "none";
+  const isDefault =
+    normalized.length === DEFAULT_ENABLED_PLUGINS.length &&
+    normalized.every((id, i) => id === DEFAULT_ENABLED_PLUGINS[i]);
+  if (isDefault) return null;
+  return normalized.join(",");
 }
 
 function escapeHtml(s: string): string {
@@ -25,13 +49,16 @@ export function buildCompanionCommand(
   profile: ProtocolProfile,
   workspaceFqdn: string,
   netscalerFqdn: string,
+  selectedPlugins?: readonly PluginCheckId[],
 ): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "https://w365check.tylermiranda.com";
+  const pluginsArg = formatPluginsCliArg(selectedPlugins);
   if (osTab === "windows") {
     const parts = [
       `powershell -ExecutionPolicy Bypass -File "$HOME\\Downloads\\w365check.ps1"`,
       `-Profile ${profile === "w365" ? "W365" : profile === "citrix" ? "Citrix" : "All"}`,
     ];
+    if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
     if (session) {
       parts.push(`-Session ${session.sessionId}`, `-Token ${session.writeToken}`);
       if (!origin.includes("w365check.tylermiranda.com")) {
@@ -47,6 +74,7 @@ export function buildCompanionCommand(
     `bash ~/Downloads/w365check.sh`,
     `--profile ${profile}`,
   ];
+  if (pluginsArg) parts.push(`--plugins ${pluginsArg}`);
   if (session) {
     parts.push(`--session ${session.sessionId}`, `--token ${session.writeToken}`);
     if (!origin.includes("w365check.tylermiranda.com")) {
@@ -64,14 +92,17 @@ export function buildHomeOneLiner(
   profile: ProtocolProfile,
   workspaceFqdn = "",
   netscalerFqdn = "",
+  selectedPlugins?: readonly PluginCheckId[],
 ): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "https://w365check.tylermiranda.com";
+  const pluginsArg = formatPluginsCliArg(selectedPlugins);
   if (osTab === "windows") {
     const parts = [
       `irm ${origin}/scripts/w365check.ps1 -OutFile $env:TEMP\\w365check.ps1;`,
       `powershell -ExecutionPolicy Bypass -File $env:TEMP\\w365check.ps1`,
       `-Profile ${profile === "w365" ? "W365" : profile === "citrix" ? "Citrix" : "All"}`,
     ];
+    if (pluginsArg) parts.push(`-Plugins ${pluginsArg}`);
     if (session) {
       parts.push(`-Session ${session.sessionId}`, `-Token ${session.writeToken}`);
       if (!origin.includes("w365check.tylermiranda.com")) {
@@ -88,6 +119,7 @@ export function buildHomeOneLiner(
     `bash /tmp/w365check.sh`,
     `--profile ${profile}`,
   ];
+  if (pluginsArg) parts.push(`--plugins ${pluginsArg}`);
   if (session) {
     parts.push(`--session ${session.sessionId}`, `--token ${session.writeToken}`);
     if (!origin.includes("w365check.tylermiranda.com")) {
@@ -109,8 +141,23 @@ export function renderCompanionCard(
   const scriptPath = state.osTab === "windows" ? "/scripts/w365check.ps1" : "/scripts/w365check.sh";
   const fileName = state.osTab === "windows" ? "w365check.ps1" : "w365check.sh";
   const shellName = state.osTab === "windows" ? "PowerShell" : "Terminal";
-  const oneLiner = buildHomeOneLiner(state.osTab, state.session, profile, workspaceFqdn, netscalerFqdn);
-  const manualCmd = buildCompanionCommand(state.osTab, state.session, profile, workspaceFqdn, netscalerFqdn);
+  const oneLiner = buildHomeOneLiner(
+    state.osTab,
+    state.session,
+    profile,
+    workspaceFqdn,
+    netscalerFqdn,
+    state.selectedPlugins,
+  );
+  const manualCmd = buildCompanionCommand(
+    state.osTab,
+    state.session,
+    profile,
+    workspaceFqdn,
+    netscalerFqdn,
+    state.selectedPlugins,
+  );
+  const selectedSet = new Set(state.selectedPlugins);
 
   return `
     <section class="rail-card" id="companion-section" aria-label="Deep Local Script">
@@ -119,12 +166,30 @@ export function renderCompanionCard(
         <span class="sha-badge" title="SHA-256: ${escapeHtml(hash)}">SHA-256 ${escapeHtml(hash.slice(0, 8))}</span>
       </div>
       <p style="margin:0 0 12px; font-size:13px; color:var(--muted);">
-        Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, and installed client versions. Never reads usernames or Wi-Fi SSIDs.
+        Tests raw UDP 3478 (W365), UDP 443 DTLS (Citrix EDT), TLS inspection, MTU, client versions, and optional VDI plugins. Never reads usernames or Wi-Fi SSIDs.
       </p>
 
       <div class="underline-tabs" role="tablist">
         <button type="button" role="tab" data-script-os="windows" class="${state.osTab === "windows" ? "active" : ""}">Windows .ps1</button>
         <button type="button" role="tab" data-script-os="macos" class="${state.osTab === "macos" ? "active" : ""}">macOS .sh</button>
+      </div>
+
+      <div class="plugin-picker" role="group" aria-label="Optional VDI plugin checks">
+        <div class="plugin-picker-head">
+          <span class="plugin-picker-title">Optional Plugin Checks</span>
+          <span class="plugin-picker-hint">Default: Zoom + Teams</span>
+        </div>
+        <div class="plugin-pill-grid">
+          ${PLUGIN_CHECK_META.map((p) => {
+            const checked = selectedSet.has(p.id);
+            return `
+              <label class="plugin-pill ${checked ? "checked" : ""}" title="${escapeHtml(p.description)}">
+                <input type="checkbox" data-plugin-toggle="${escapeHtml(p.id)}" ${checked ? "checked" : ""} />
+                <span>${escapeHtml(p.shortLabel)}</span>
+              </label>
+            `;
+          }).join("")}
+        </div>
       </div>
 
       <p style="margin:0 0 6px; font-size:12px; color:var(--muted);">

@@ -1,3 +1,5 @@
+import type { PluginCheckId } from "../shared/types";
+
 export interface EndpointSpec {
   id: string;
   name: string;
@@ -25,9 +27,61 @@ export const DOC_LINKS = {
     "https://docs.citrix.com/en-us/citrix-gateway-service/system-requirements.html",
   citrixHdxPlusW365:
     "https://docs.citrix.com/en-us/citrix-daas/hdx-plus-for-windows-365.html",
+  zoomVdi:
+    "https://support.zoom.com/hc/en/article?id=zm_kb&sysparm_article=KB0063824",
+  teamsSlimCore:
+    "https://learn.microsoft.com/en-us/microsoftteams/vdi-2",
+  webexVdi:
+    "https://help.webex.com/en-us/article/ng7b9m5/Webex-App-%7C-VDI-release-notes",
+  controlUpRemoteDx:
+    "https://support.controlup.com/docs/remote-dx-overview",
   turnstilePrivacy:
     "https://www.cloudflare.com/turnstile-privacy-policy/",
 } as const;
+
+export interface PluginCheckMeta {
+  id: PluginCheckId;
+  label: string;
+  shortLabel: string;
+  defaultEnabled: boolean;
+  description: string;
+  docUrl: string;
+}
+
+export const PLUGIN_CHECK_META: readonly PluginCheckMeta[] = [
+  {
+    id: "zoom",
+    label: "Zoom VDI Plugin",
+    shortLabel: "Zoom VDI",
+    defaultEnabled: true,
+    description: "Checks Zoom VDI Universal Plugin install, version, AVD/Citrix hooks, and VDA allow-list.",
+    docUrl: DOC_LINKS.zoomVdi,
+  },
+  {
+    id: "teams",
+    label: "Teams SlimCore (VDI 2.0)",
+    shortLabel: "Teams SlimCore",
+    defaultEnabled: true,
+    description: "Checks SlimCore MSIX/staging readiness, Windows App / Citrix plugin min versions, and VDA channels.",
+    docUrl: DOC_LINKS.teamsSlimCore,
+  },
+  {
+    id: "webex",
+    label: "Webex VDI Plugin",
+    shortLabel: "Webex VDI",
+    defaultEnabled: false,
+    description: "Checks Cisco Webex VDI thin-client plugin, AVD/Citrix hooks, and VDA NativeVDI registry.",
+    docUrl: DOC_LINKS.webexVdi,
+  },
+  {
+    id: "remotedx",
+    label: "ControlUp RemoteDX",
+    shortLabel: "RemoteDX",
+    defaultEnabled: false,
+    description: "Checks ControlUp RemoteDX (cuepux.dll / CUEPUX-Plugin.dll) and Citrix CUEPUX virtual channel.",
+    docUrl: DOC_LINKS.controlUpRemoteDx,
+  },
+] as const;
 
 export const THRESHOLDS = {
   edgeRttGoodMs: 55,

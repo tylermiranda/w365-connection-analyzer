@@ -25,6 +25,7 @@ param(
   [string]$Token = "",
   [ValidateSet("All", "W365", "Citrix")]
   [string]$Profile = "All",
+  [string[]]$Plugins = @("zoom", "teams"),
   [string]$WorkspaceFqdn = "",
   [string]$NetScalerFqdn = "",
   [switch]$HostMode,
@@ -38,6 +39,138 @@ $ProgressPreference = "SilentlyContinue"
 
 $StartedAt = (Get-Date).ToUniversalTime().ToString("o")
 $Checks = New-Object System.Collections.ArrayList
+$PluginTelemetry = [ordered]@{}
+
+function Resolve-EnabledPlugins {
+  param([string[]]$RawPlugins)
+  $canonical = @("zoom", "teams", "webex", "remotedx")
+  $tokens = New-Object System.Collections.Generic.List[string]
+  foreach ($entry in $RawPlugins) {
+    if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+    foreach ($part in ($entry -split ",")) {
+      $clean = $part.Trim().ToLowerInvariant()
+      if ($clean) { [void]$tokens.Add($clean) }
+    }
+  }
+  if ($tokens.Contains("none")) { return @() }
+  if ($tokens.Contains("all")) { return $canonical }
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($id in $canonical) {
+    if ($tokens.Contains($id)) { [void]$out.Add($id) }
+  }
+  return @($out)
+}
+
+$EnabledPlugins = @(Resolve-EnabledPlugins -RawPlugins $Plugins)
+
+function Compare-VersionAtLeast {
+  param([string]$Actual, [string]$Minimum)
+  if ([string]::IsNullOrWhiteSpace($Actual) -or [string]::IsNullOrWhiteSpace($Minimum)) { return $false }
+  $aParts = [regex]::Matches($Actual, "\d+") | ForEach-Object { [int]$_.Value }
+  $mParts = [regex]::Matches($Minimum, "\d+") | ForEach-Object { [int]$_.Value }
+  if ($aParts.Count -eq 0 -or $mParts.Count -eq 0) { return $false }
+  $len = [math]::Max($aParts.Count, $mParts.Count)
+  for ($i = 0; $i -lt $len; $i++) {
+    $av = if ($i -lt $aParts.Count) { $aParts[$i] } else { 0 }
+    $mv = if ($i -lt $mParts.Count) { $mParts[$i] } else { 0 }
+    if ($av -gt $mv) { return $true }
+    if ($av -lt $mv) { return $false }
+  }
+  return $true
+}
+
+function Get-FileVersionSafe {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return $null }
+  try {
+    $vi = (Get-Item $Path -ErrorAction Stop).VersionInfo
+    if (-not [string]::IsNullOrWhiteSpace($vi.ProductVersion)) { return $vi.ProductVersion.Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($vi.FileVersion)) { return $vi.FileVersion.Trim() }
+  } catch {}
+  return $null
+}
+
+function Get-UninstallMatches {
+  param([string]$RegexPattern)
+  $roots = @(
+    "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+    "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*"
+  )
+  $matches = New-Object System.Collections.ArrayList
+  foreach ($r in $roots) {
+    $items = Get-ItemProperty $r -ErrorAction SilentlyContinue
+    foreach ($it in $items) {
+      if ($it.DisplayName -and ($it.DisplayName -match $RegexPattern)) {
+        [void]$matches.Add($it)
+      }
+    }
+  }
+  return @($matches)
+}
+
+function Get-CitrixVirtualDriverExList {
+  $list = New-Object System.Collections.Generic.List[string]
+  foreach ($regPath in @(
+    "HKLM:\SOFTWARE\WOW6432Node\Citrix\ICA Client\Engine\Configuration\Advanced\Modules\ICA 3.0",
+    "HKLM:\SOFTWARE\Citrix\ICA Client\Engine\Configuration\Advanced\Modules\ICA 3.0"
+  )) {
+    $val = (Get-ItemProperty $regPath -ErrorAction SilentlyContinue).VirtualDriverEx
+    if (-not [string]::IsNullOrWhiteSpace($val)) {
+      foreach ($p in ($val -split ",")) {
+        $t = $p.Trim()
+        if ($t -and -not $list.Contains($t.ToLowerInvariant())) {
+          [void]$list.Add($t.ToLowerInvariant())
+        }
+      }
+    }
+  }
+  return @($list)
+}
+
+function Get-CitrixVdaAllowListState {
+  $isVda = (Test-Path "HKLM:\SOFTWARE\Citrix\VirtualDesktopAgent") -or
+           (Test-Path "HKLM:\SOFTWARE\Citrix\XdServices") -or
+           ($null -ne (Get-Service -Name "BrokerAgent" -ErrorAction SilentlyContinue))
+  $entries = New-Object System.Collections.Generic.List[string]
+  $disabled = $false
+  foreach ($vcPath in @(
+    "HKLM:\SOFTWARE\Policies\Citrix\VCPolicies",
+    "HKLM:\SOFTWARE\WOW6432Node\Policies\Citrix\VCPolicies"
+  )) {
+    $raw = (Get-ItemProperty $vcPath -ErrorAction SilentlyContinue).VirtualChannelWhiteList
+    if ($null -ne $raw) {
+      foreach ($line in @($raw)) {
+        $s = [string]$line
+        if ($s.Trim().ToLowerInvariant() -eq "=disabled=") { $disabled = $true }
+        elseif (-not [string]::IsNullOrWhiteSpace($s)) { [void]$entries.Add($s.Trim()) }
+      }
+    }
+  }
+  return @{ isVda = [bool]$isVda; disabled = [bool]$disabled; entries = @($entries) }
+}
+
+function Test-CitrixVdaChannelsAllowed {
+  param(
+    [hashtable]$State,
+    [string[]]$RequiredPrefixes,
+    [bool]$AnyMatch = $false
+  )
+  if (-not $State.isVda -or $State.disabled) {
+    return @{ ok = $true; missing = @(); disabled = $State.disabled }
+  }
+  $matched = New-Object System.Collections.Generic.List[string]
+  $missing = New-Object System.Collections.Generic.List[string]
+  foreach ($pref in $RequiredPrefixes) {
+    $found = $false
+    foreach ($e in $State.entries) {
+      if ($e -match ("^" + [regex]::Escape($pref) + "(,|$)")) { $found = $true; break }
+    }
+    if ($found) { [void]$matched.Add($pref) } else { [void]$missing.Add($pref) }
+  }
+  $ok = if ($AnyMatch) { $matched.Count -gt 0 } else { $missing.Count -eq 0 }
+  return @{ ok = $ok; missing = @($missing); disabled = $false }
+}
 
 Write-Host ""
 Write-Host "W365 & Citrix Connection Analyzer (Local Companion Script)" -ForegroundColor Green
@@ -399,13 +532,254 @@ $proxyEnabled = ($inetKey.ProxyEnable -eq 1) -or (-not [string]::IsNullOrWhiteSp
 $pacUrl = $inetKey.AutoConfigURL
 
 # Installed Client Versions (Windows App / MSRDC & Citrix Workspace app)
-$winAppVer = (Get-AppxPackage -Name "*Windows365*","*MicrosoftCorporationII.Windows365*","*WindowsApp*" | Select-Object -First 1).Version
+$winAppPkg = Get-AppxPackage -Name "*Windows365*","*MicrosoftCorporationII.Windows365*","*WindowsApp*" | Select-Object -First 1
+$winAppVer = if ($winAppPkg) { $winAppPkg.Version } else { $null }
+$msrdcExe = @("$env:ProgramFiles\Remote Desktop\msrdcw.exe", "${env:ProgramFiles(x86)}\Remote Desktop\msrdcw.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+$msrdcVer = if ($msrdcExe) { Get-FileVersionSafe -Path $msrdcExe } else { $null }
 $cwaKey = Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Citrix\ICA Client","HKLM:\SOFTWARE\Citrix\ICA Client" -ErrorAction SilentlyContinue | Select-Object -First 1
 $cwaVer = if ($cwaKey) { $cwaKey.Version } else { $null }
 if ($cwaVer) {
   Add-Check -Id "L-CLIENT-CWA" -Category "client_host" -Name "Citrix Workspace App Version" `
     -Target "Local Windows Registry" -Protocol "Client" -Status "pass" -LatencyMs 0 `
     -Summary "Installed Citrix Workspace app version $cwaVer (HDX Direct requires 2409+)."
+}
+
+# 1b. Optional VDI Plugin Checks (Default: zoom, teams | Opt-in: webex, remotedx)
+$teamsOptReady = $null
+$hasWinApp = -not [string]::IsNullOrWhiteSpace($winAppVer)
+$hasMsrdc = -not [string]::IsNullOrWhiteSpace($msrdcVer)
+$hasCitrix = -not [string]::IsNullOrWhiteSpace($cwaVer)
+$scopeW365 = if ($Profile -eq "W365") { $true } elseif ($Profile -eq "Citrix") { $false } else { $hasWinApp -or $hasMsrdc -or (-not $hasCitrix) }
+$scopeCitrix = if ($Profile -eq "Citrix") { $true } elseif ($Profile -eq "W365") { $false } else { $hasCitrix -or (-not ($hasWinApp -or $hasMsrdc)) }
+$citrixDrivers = @(Get-CitrixVirtualDriverExList)
+
+if ($EnabledPlugins -contains "zoom") {
+  $zoomDirs = @("$env:ProgramFiles\ZoomVDIUniversalPlugin", "${env:ProgramFiles(x86)}\ZoomVDIUniversalPlugin") | Where-Object { Test-Path $_ }
+  $zoomDll = @(
+    "$env:ProgramFiles\ZoomVDIUniversalPlugin\x64\ZoomMedia.dll",
+    "$env:ProgramFiles\ZoomVDIUniversalPlugin\ZoomMedia.dll",
+    "${env:ProgramFiles(x86)}\ZoomVDIUniversalPlugin\ZoomMedia.dll"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $zoomVer = Get-FileVersionSafe -Path $zoomDll
+  $zoomUninstall = @(Get-UninstallMatches -RegexPattern "Zoom.*VDI.*Plugin|ZoomVDIUniversalPlugin")
+  if (-not $zoomVer -and $zoomUninstall.Count -gt 0) { $zoomVer = $zoomUninstall[0].DisplayVersion }
+  $zoomReg = (Test-Path "HKLM:\SOFTWARE\ZoomVDIUniversalPlugin") -or (Test-Path "HKLM:\SOFTWARE\Zoom\Vdi\AllInOneMSI")
+  $zoomInstalled = ($zoomDirs.Count -gt 0) -or ($null -ne $zoomDll) -or ($zoomUninstall.Count -gt 0) -or $zoomReg
+
+  $zoomAvdHook = Test-Path "HKLM:\SOFTWARE\Microsoft\Terminal Server Client\Default\AddIns\ZoomWVD"
+  $zoomCtxMod = (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Citrix\ICA Client\Engine\Configuration\Advanced\Modules\ZoomCitrixMediaPlugin") -or
+                (Test-Path "HKLM:\SOFTWARE\Citrix\ICA Client\Engine\Configuration\Advanced\Modules\ZoomCitrixMediaPlugin")
+  $zoomCtxDriverEx = $citrixDrivers -contains "zoomcitrixmediaplugin"
+  $zoomCtxHook = $zoomCtxMod -and $zoomCtxDriverEx
+
+  $regs = New-Object System.Collections.Generic.List[string]
+  if ($zoomAvdHook) { [void]$regs.Add("AVD/W365 (ZoomWVD)") }
+  if ($zoomCtxHook) { [void]$regs.Add("Citrix (ZoomCitrixMediaPlugin)") }
+  elseif ($zoomCtxMod) { [void]$regs.Add("Citrix (subkey only, missing VirtualDriverEx)") }
+
+  $missingHooks = New-Object System.Collections.Generic.List[string]
+  if ($scopeW365 -and ($hasWinApp -or $hasMsrdc -or $Profile -eq "W365") -and -not $zoomAvdHook) { [void]$missingHooks.Add("AVD/W365 AddIn (ZoomWVD)") }
+  if ($scopeCitrix -and ($hasCitrix -or $Profile -eq "Citrix") -and -not $zoomCtxHook) { [void]$missingHooks.Add("Citrix VirtualDriverEx (ZoomCitrixMediaPlugin)") }
+
+  $zStatus = if ($zoomInstalled -and $missingHooks.Count -eq 0) { "pass" } else { "warn" }
+  $zVerLabel = if ($zoomVer) { "v$zoomVer" } else { "version unknown" }
+  $zSummary = if (-not $zoomInstalled) {
+    "Zoom VDI Plugin not detected on this Windows endpoint."
+  } elseif ($missingHooks.Count -gt 0) {
+    "Zoom VDI Plugin ($zVerLabel) installed, but missing hook(s) for active client(s): $($missingHooks -join ', ')."
+  } else {
+    $regText = if ($regs.Count -gt 0) { " Hooks: $($regs -join ', ')." } else { "" }
+    "Zoom VDI Plugin ($zVerLabel) detected.$regText"
+  }
+  $PluginTelemetry["zoom"] = [ordered]@{
+    enabled       = $true
+    installed     = [bool]$zoomInstalled
+    version       = $zoomVer
+    registrations = @($regs)
+    detail        = $zSummary
+  }
+  Add-Check -Id "L-PLUGIN-ZOOM" -Category "client_host" -Name "Zoom VDI Plugin" `
+    -Target "ZoomVDIUniversalPlugin / Registry" -Protocol "VDI Plugin" -Status $zStatus -LatencyMs 0 `
+    -Summary $zSummary `
+    -Remediation "Install the Zoom VDI Universal Plugin for Windows with AVD and/or Citrix components enabled (INSTALLFORAVD / INSTALLFORCITRIX) and verify VirtualDriverEx includes ZoomCitrixMediaPlugin." `
+    -SoftCheck $true
+}
+
+if ($EnabledPlugins -contains "teams") {
+  $slimPkg = Get-AppxPackage -Name "Microsoft.Teams.SlimCore*" | Select-Object -First 1
+  $slimInstalled = ($null -ne $slimPkg) -and ($slimPkg.Status -eq "Ok")
+  $slimVer = if ($slimPkg) { $slimPkg.Version } else { $null }
+
+  $ctxTeamsDll = @(
+    "${env:ProgramFiles(x86)}\Citrix\ICA Client\MsTeamsPluginCitrix.dll",
+    "$env:ProgramFiles\Citrix\ICA Client\MsTeamsPluginCitrix.dll"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $ctxTeamsVer = Get-FileVersionSafe -Path $ctxTeamsDll
+
+  $appxPol = Get-ItemProperty "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Appx" -ErrorAction SilentlyContinue
+  $appxBlocked = ($appxPol.AllowAllTrustedApps -eq 0) -or ($appxPol.BlockNonAdminUserInstall -eq 1)
+  $arsSvc = Get-Service -Name "AppReadiness" -ErrorAction SilentlyContinue
+  $arsDisabled = ($null -ne $arsSvc) -and ($arsSvc.StartType -eq "Disabled")
+
+  $issues = New-Object System.Collections.Generic.List[string]
+  $regs = New-Object System.Collections.Generic.List[string]
+  $clientPrereqOk = $false
+
+  if ($scopeW365 -and ($hasWinApp -or $hasMsrdc -or $Profile -eq "W365")) {
+    if ($hasWinApp -and (Compare-VersionAtLeast -Actual $winAppVer -Minimum "2.0.352.0")) {
+      [void]$regs.Add("Windows App v$winAppVer")
+      $clientPrereqOk = $true
+    } elseif ($hasWinApp) {
+      [void]$issues.Add("Windows App v$winAppVer is below SlimCore minimum 2.0.352.0")
+    } elseif ($hasMsrdc) {
+      [void]$issues.Add("Legacy Remote Desktop Client (MSRDC) detected; SlimCore requires Windows App 2.0.352.0+")
+    } else {
+      [void]$issues.Add("Windows App 2.0.352.0+ not detected")
+    }
+  }
+
+  if ($scopeCitrix -and ($hasCitrix -or $Profile -eq "Citrix")) {
+    if ($ctxTeamsDll) {
+      if ($ctxTeamsVer -and -not (Compare-VersionAtLeast -Actual $ctxTeamsVer -Minimum "2024.41.1.1")) {
+        [void]$issues.Add("MsTeamsPluginCitrix.dll v$ctxTeamsVer is below minimum 2024.41.1.1")
+      } else {
+        [void]$regs.Add("Citrix MsTeamsPluginCitrix $(if ($ctxTeamsVer) { "v$ctxTeamsVer" } else { 'installed' })")
+        $clientPrereqOk = $true
+      }
+    } else {
+      [void]$issues.Add("MsTeamsPluginCitrix.dll missing from Citrix ICA Client (install via CitrixWorkspaceApp.exe /installMSTeamsPlugin)")
+    }
+  }
+
+  if ($appxBlocked) { [void]$issues.Add("AppX policy restricts non-admin MSIX staging (HKLM\SOFTWARE\Policies\Microsoft\Windows\Appx)") }
+  if ($arsDisabled) { [void]$issues.Add("Windows App Readiness Service (AppReadiness) is Disabled") }
+
+  $stagingReady = $clientPrereqOk -and (-not $appxBlocked) -and (-not $arsDisabled)
+  $tStatus = if (($slimInstalled -or $stagingReady) -and $issues.Count -eq 0) { "pass" } else { "warn" }
+  $teamsOptReady = ($tStatus -eq "pass")
+
+  $tSummary = if ($issues.Count -gt 0) {
+    "Teams SlimCore readiness issue(s): $($issues -join '; ')."
+  } elseif ($slimInstalled) {
+    "Teams SlimCore MSIX v$slimVer staged (Status: Ok). Client hooks: $($regs -join ', ')."
+  } else {
+    "Client/plugin prerequisites ready ($($regs -join ', ')); SlimCore MSIX will auto-stage on demand on first Teams VDI call."
+  }
+  $PluginTelemetry["teams"] = [ordered]@{
+    enabled       = $true
+    installed     = [bool]$slimInstalled
+    version       = if ($slimVer) { $slimVer } else { $ctxTeamsVer }
+    registrations = @($regs)
+    stagingReady  = [bool]$stagingReady
+    detail        = $tSummary
+  }
+  Add-Check -Id "L-PLUGIN-TEAMS-SLIMCORE" -Category "client_host" -Name "Microsoft Teams SlimCore (VDI 2.0)" `
+    -Target "Microsoft.Teams.SlimCore* / Client Plugin" -Protocol "VDI Plugin" -Status $tStatus -LatencyMs 0 `
+    -Summary $tSummary `
+    -Remediation "Install Windows App 2.0.352.0+ (for W365/AVD) or Citrix Workspace with /installMSTeamsPlugin (MsTeamsPluginCitrix.dll 2024.41.1.1+), allow non-admin MSIX staging, and keep AppReadiness enabled." `
+    -SoftCheck $true
+}
+
+if ($EnabledPlugins -contains "webex") {
+  $webexUninstall = @(Get-UninstallMatches -RegexPattern "Webex.*VDI|Cisco.*VDI.*Plugin|Cisco Teams VDI")
+  $webexVer = if ($webexUninstall.Count -gt 0) { $webexUninstall[0].DisplayVersion } else { $null }
+  $webexDirs = @(
+    "$env:ProgramFiles\Cisco Teams VDI Client",
+    "${env:ProgramFiles(x86)}\Cisco Teams VDI Client",
+    "$env:ProgramFiles\Cisco Spark VDI",
+    "${env:ProgramFiles(x86)}\Cisco Spark VDI"
+  ) | Where-Object { Test-Path $_ }
+
+  $avdAddInKeys = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Terminal Server Client\Default\AddIns" -ErrorAction SilentlyContinue
+  $webexAvdHook = $null -ne ($avdAddInKeys | Where-Object { $_.PSChildName -match "Webex|Cisco" } | Select-Object -First 1)
+  $webexCtxDriverEx = $null -ne ($citrixDrivers | Where-Object { $_ -match "webex|cisco" } | Select-Object -First 1)
+  $webexCtxMod = $false
+  foreach ($mRoot in @(
+    "HKLM:\SOFTWARE\WOW6432Node\Citrix\ICA Client\Engine\Configuration\Advanced\Modules",
+    "HKLM:\SOFTWARE\Citrix\ICA Client\Engine\Configuration\Advanced\Modules"
+  )) {
+    if (Get-ChildItem $mRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "Webex|Cisco" }) {
+      $webexCtxMod = $true
+    }
+  }
+  $webexCtxHook = $webexCtxMod -or $webexCtxDriverEx
+  $webexInstalled = ($webexUninstall.Count -gt 0) -or ($webexDirs.Count -gt 0) -or $webexAvdHook -or $webexCtxHook
+
+  $regs = New-Object System.Collections.Generic.List[string]
+  if ($webexAvdHook) { [void]$regs.Add("AVD/W365 AddIn") }
+  if ($webexCtxHook) { [void]$regs.Add("Citrix VirtualDriver") }
+
+  $missingHooks = New-Object System.Collections.Generic.List[string]
+  if ($scopeW365 -and ($hasWinApp -or $hasMsrdc -or $Profile -eq "W365") -and -not $webexAvdHook) { [void]$missingHooks.Add("AVD/W365 AddIn") }
+  if ($scopeCitrix -and ($hasCitrix -or $Profile -eq "Citrix") -and -not $webexCtxHook) { [void]$missingHooks.Add("Citrix VirtualDriverEx") }
+
+  $wStatus = if ($webexInstalled -and $missingHooks.Count -eq 0) { "pass" } else { "warn" }
+  $wVerLabel = if ($webexVer) { "v$webexVer" } else { "detected" }
+  $wSummary = if (-not $webexInstalled) {
+    "Cisco Webex VDI Plugin not detected (standalone desktop Webex App is not a VDI plugin)."
+  } elseif ($missingHooks.Count -gt 0) {
+    "Webex VDI Plugin ($wVerLabel) found, but missing registration hook(s): $($missingHooks -join ', ')."
+  } else {
+    "Webex VDI Plugin ($wVerLabel) detected. Hooks: $($regs -join ', ')."
+  }
+  $PluginTelemetry["webex"] = [ordered]@{
+    enabled       = $true
+    installed     = [bool]$webexInstalled
+    version       = $webexVer
+    registrations = @($regs)
+    detail        = $wSummary
+  }
+  Add-Check -Id "L-PLUGIN-WEBEX" -Category "client_host" -Name "Cisco Webex VDI Plugin" `
+    -Target "Webex VDI Plugin / VirtualDriverEx" -Protocol "VDI Plugin" -Status $wStatus -LatencyMs 0 `
+    -Summary $wSummary `
+    -Remediation "Install the Cisco Webex App VDI thin-client plugin matching your VDI platform (Windows App/AVD or Citrix Workspace)." `
+    -SoftCheck $true
+}
+
+if ($EnabledPlugins -contains "remotedx") {
+  $rdxAvdDll = @(
+    "$env:ProgramFiles\ControlUp Remote DX - Microsoft\CUEPUX-Plugin.dll",
+    "${env:ProgramFiles(x86)}\ControlUp Remote DX - Microsoft\CUEPUX-Plugin.dll"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $rdxCtxDll = @(
+    "${env:ProgramFiles(x86)}\Citrix\ICA Client\cuepux.dll",
+    "$env:ProgramFiles\Citrix\ICA Client\cuepux.dll"
+  ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+  $rdxVer = if ($rdxAvdDll) { Get-FileVersionSafe -Path $rdxAvdDll } elseif ($rdxCtxDll) { Get-FileVersionSafe -Path $rdxCtxDll } else { $null }
+  $rdxReg = Test-Path "HKLM:\SOFTWARE\ControlUp\Remote DX"
+  $rdxCtxDriver = ($citrixDrivers -contains "cuepux") -or ($null -ne $rdxCtxDll)
+  $rdxAvdHook = ($null -ne $rdxAvdDll) -or ($null -ne (Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Terminal Server Client\Default\AddIns" -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match "CUEPUX|ControlUp" } | Select-Object -First 1))
+  $rdxInstalled = ($null -ne $rdxAvdDll) -or ($null -ne $rdxCtxDll) -or $rdxReg
+
+  $regs = New-Object System.Collections.Generic.List[string]
+  if ($rdxAvdHook) { [void]$regs.Add("W365/AVD (CUEPUX-Plugin.dll)") }
+  if ($rdxCtxDriver) { [void]$regs.Add("Citrix (cuepux.dll)") }
+
+  $missingHooks = New-Object System.Collections.Generic.List[string]
+  if ($scopeW365 -and ($hasWinApp -or $hasMsrdc -or $Profile -eq "W365") -and -not $rdxAvdHook) { [void]$missingHooks.Add("W365/AVD CUEPUX-Plugin.dll") }
+  if ($scopeCitrix -and ($hasCitrix -or $Profile -eq "Citrix") -and -not $rdxCtxDriver) { [void]$missingHooks.Add("Citrix cuepux.dll") }
+
+  $rStatus = if ($rdxInstalled -and $missingHooks.Count -eq 0) { "pass" } else { "warn" }
+  $rVerLabel = if ($rdxVer) { "v$rdxVer" } else { "detected" }
+  $rSummary = if (-not $rdxInstalled) {
+    "ControlUp RemoteDX plugin not detected on this Windows endpoint."
+  } elseif ($missingHooks.Count -gt 0) {
+    "ControlUp RemoteDX ($rVerLabel) partially installed; missing $($missingHooks -join ', ')."
+  } else {
+    "ControlUp RemoteDX ($rVerLabel) detected. Hooks: $($regs -join ', ')."
+  }
+  $PluginTelemetry["remotedx"] = [ordered]@{
+    enabled       = $true
+    installed     = [bool]$rdxInstalled
+    version       = $rdxVer
+    registrations = @($regs)
+    detail        = $rSummary
+  }
+  Add-Check -Id "L-PLUGIN-REMOTEDX" -Category "client_host" -Name "ControlUp RemoteDX Plugin" `
+    -Target "cuepux.dll / CUEPUX-Plugin.dll" -Protocol "VDI Plugin" -Status $rStatus -LatencyMs 0 `
+    -Summary $rSummary `
+    -Remediation "Install ControlUp Remote Clients (RemoteDX) for Microsoft AVD/W365 (curdx_windows_microsoft.exe) and/or Citrix Workspace (curdx-windows-citrix.msi)." `
+    -SoftCheck $true
 }
 
 # 2. Windows 365 Native Deep Probes
@@ -504,6 +878,106 @@ if ($HostMode) {
     -HostName "reg.c.nssvc.net" -Remediation "Allow VDA outbound TCP 443 to reg.c.nssvc.net (*.c.nssvc.net)." -IsHostOnly $true
   Test-TlsEndpoint -Id "C-CTX-HDXPLUS-REG" -Category "client_host" -Name "HDX Plus Cloud PC Registration" `
     -HostName "api.cloud.com" -Remediation "Allow Cloud PC outbound TCP 443 to api.cloud.com (/cloudpcregistration) and *.apps.cloud.com." -IsHostOnly $true
+
+  $vdaState = Get-CitrixVdaAllowListState
+
+  if ($EnabledPlugins -contains "zoom") {
+    $zoomHostInstall = (@(Get-UninstallMatches -RegexPattern "Zoom.*VDI" | Where-Object { $_.DisplayName -notmatch "Plugin" }).Count -gt 0) -or
+                       (Test-Path "$env:ProgramFiles\ZoomVDI\bin\Zoom.exe") -or
+                       (Test-Path "${env:ProgramFiles(x86)}\ZoomVDI\bin\Zoom.exe")
+    $vcZoom = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("ZOOMHDX", "ZOOMHDC", "ZOOMHDA", "ZOOMHDS", "ZOOMHDV")
+    $zhIssues = New-Object System.Collections.Generic.List[string]
+    if (-not $zoomHostInstall) { [void]$zhIssues.Add("Zoom VDI host client not detected") }
+    if ($vdaState.isVda -and -not $vcZoom.ok) { [void]$zhIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcZoom.missing -join ', ')") }
+    $zhStatus = if ($zhIssues.Count -eq 0) { "pass" } else { "warn" }
+    $zhSummary = if ($zhIssues.Count -eq 0) {
+      if ($vdaState.isVda) { "Zoom VDI host client installed and Citrix VirtualChannelWhiteList allows Zoom channels." } else { "Zoom VDI host client installed." }
+    } else {
+      "Zoom VDI host issue(s): $($zhIssues -join '; ')."
+    }
+    if ($PluginTelemetry.Contains("zoom")) { $PluginTelemetry["zoom"]["hostReady"] = ($zhStatus -eq "pass") }
+    Add-Check -Id "C-PLUGIN-ZOOM" -Category "client_host" -Name "Zoom VDI Host & Virtual Channels" `
+      -Target "ZoomVDI / VCPolicies" -Protocol "VDI Host" -Status $zhStatus -LatencyMs 0 `
+      -Summary $zhSummary `
+      -Remediation "Install the Zoom VDI host client on the Cloud PC/VDA and allow ZOOMHDX, ZOOMHDC, ZOOMHDA, ZOOMHDS, ZOOMHDV (plus 1ZOOMAUS for plugin management) in Citrix Virtual Channel Allow List." `
+      -SoftCheck $true -IsHostOnly $true
+  }
+
+  if ($EnabledPlugins -contains "teams") {
+    $teamsHostPkg = Get-AppxPackage -Name "MSTeams" | Select-Object -First 1
+    $teamsHostVer = if ($teamsHostPkg) { $teamsHostPkg.Version } else { $null }
+    $isWvdReg = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Teams" -ErrorAction SilentlyContinue).IsWVDEnvironment
+    $vcTeams = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("MSTEAMS", "MSTEAM1", "MSTEAM2")
+    $thIssues = New-Object System.Collections.Generic.List[string]
+    if (-not $teamsHostVer) {
+      [void]$thIssues.Add("New Microsoft Teams (MSTeams) package not detected on host")
+    } else {
+      $minHostVer = if ($vdaState.isVda) { "24295.605.3225.8804" } else { "24193.1805.3040.8975" }
+      if (-not (Compare-VersionAtLeast -Actual $teamsHostVer -Minimum $minHostVer)) {
+        [void]$thIssues.Add("Host Teams v$teamsHostVer is below SlimCore minimum $minHostVer")
+      }
+    }
+    if ((-not $vdaState.isVda -or $Profile -eq "W365") -and $isWvdReg -ne 1) {
+      [void]$thIssues.Add("HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment is not set to 1")
+    }
+    if ($vdaState.isVda -and -not $vcTeams.ok) {
+      [void]$thIssues.Add("Citrix VirtualChannelWhiteList missing: $($vcTeams.missing -join ', ')")
+    }
+    $thStatus = if ($thIssues.Count -eq 0) { "pass" } else { "warn" }
+    $thSummary = if ($thIssues.Count -eq 0) {
+      "Teams SlimCore host prerequisites verified (MSTeams v$teamsHostVer)."
+    } else {
+      "Teams SlimCore host issue(s): $($thIssues -join '; ')."
+    }
+    if ($PluginTelemetry.Contains("teams")) { $PluginTelemetry["teams"]["hostReady"] = ($thStatus -eq "pass") }
+    Add-Check -Id "C-PLUGIN-TEAMS-SLIMCORE" -Category "client_host" -Name "Teams SlimCore Host & VDA Channels" `
+      -Target "MSTeams / IsWVDEnvironment / VCPolicies" -Protocol "VDI Host" -Status $thStatus -LatencyMs 0 `
+      -Summary $thSummary `
+      -Remediation "Update New Teams on the host (24193.1805.3040.8975+ W365 / 24295.605.3225.8804+ Citrix), set HKLM\SOFTWARE\Microsoft\Teams\IsWVDEnvironment=1 on W365/AVD, and allow MSTEAMS, MSTEAM1, MSTEAM2 in Citrix Studio." `
+      -SoftCheck $true -IsHostOnly $true
+  }
+
+  if ($EnabledPlugins -contains "webex") {
+    $vdi64 = (Get-ItemProperty "HKLM:\SOFTWARE\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
+    $vdi32 = (Get-ItemProperty "HKLM:\SOFTWARE\WOW6432Node\Webex\NativeVDI" -ErrorAction SilentlyContinue).VDIFeatureEnabled
+    $vdiFlagOn = ($vdi64 -eq 1) -or ($vdi32 -eq 1)
+    $vcWebex = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CSCOMT", "CISCO") -AnyMatch $true
+    $whIssues = New-Object System.Collections.Generic.List[string]
+    if (-not $vdiFlagOn) { [void]$whIssues.Add("Webex NativeVDI VDIFeatureEnabled=1 registry value not detected") }
+    if ($vdaState.isVda -and -not $vcWebex.ok) { [void]$whIssues.Add("Citrix VirtualChannelWhiteList does not include CSCOMT or CISCO") }
+    $whStatus = if ($whIssues.Count -eq 0) { "pass" } else { "warn" }
+    $whSummary = if ($whIssues.Count -eq 0) {
+      "Webex VDI host configuration verified (VDIFeatureEnabled=1)."
+    } else {
+      "Webex VDI host issue(s): $($whIssues -join '; ')."
+    }
+    if ($PluginTelemetry.Contains("webex")) { $PluginTelemetry["webex"]["hostReady"] = ($whStatus -eq "pass") }
+    Add-Check -Id "C-PLUGIN-WEBEX" -Category "client_host" -Name "Webex VDI Host & Virtual Channels" `
+      -Target "Webex\NativeVDI / VCPolicies" -Protocol "VDI Host" -Status $whStatus -LatencyMs 0 `
+      -Summary $whSummary `
+      -Remediation "Install Webex App with ENABLEVDI=1, verify HKLM\SOFTWARE\Webex\NativeVDI\VDIFeatureEnabled=1, and allow CSCOMT/CISCO in Citrix Virtual Channel Allow List." `
+      -SoftCheck $true -IsHostOnly $true
+  }
+
+  if ($EnabledPlugins -contains "remotedx") {
+    $cuHelper = Get-ChildItem "$env:ProgramFiles\Smart-X\ControlUpAgent" -Filter "cuAgentHelper.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    $vcRdx = Test-CitrixVdaChannelsAllowed -State $vdaState -RequiredPrefixes @("CUEPUX")
+    $rhIssues = New-Object System.Collections.Generic.List[string]
+    if (-not $cuHelper) { [void]$rhIssues.Add("ControlUp Agent helper (cuAgentHelper.exe) not found") }
+    if ($vdaState.isVda -and -not $vcRdx.ok) { [void]$rhIssues.Add("Citrix VirtualChannelWhiteList missing CUEPUX") }
+    $rhStatus = if ($rhIssues.Count -eq 0) { "pass" } else { "warn" }
+    $rhSummary = if ($rhIssues.Count -eq 0) {
+      "ControlUp Agent & CUEPUX virtual channel host readiness verified."
+    } else {
+      "ControlUp RemoteDX host issue(s): $($rhIssues -join '; ')."
+    }
+    if ($PluginTelemetry.Contains("remotedx")) { $PluginTelemetry["remotedx"]["hostReady"] = ($rhStatus -eq "pass") }
+    Add-Check -Id "C-PLUGIN-REMOTEDX" -Category "client_host" -Name "ControlUp RemoteDX Host & CUEPUX Channel" `
+      -Target "ControlUpAgent / VCPolicies" -Protocol "VDI Host" -Status $rhStatus -LatencyMs 0 `
+      -Summary $rhSummary `
+      -Remediation "Ensure ControlUp Agent is installed on the host and add CUEPUX,C:\Program Files\Smart-X\ControlUpAgent\Version *\cuAgentHelper.exe to the Citrix Virtual Channel Allow List." `
+      -SoftCheck $true -IsHostOnly $true
+  }
 }
 
 $CompletedAt = (Get-Date).ToUniversalTime().ToString("o")
@@ -512,12 +986,13 @@ $sources = if ($HostMode) { @("local_script", "host_script") } else { @("local_s
 $report = [ordered]@{
   schemaVersion = "1.0"
   context       = [ordered]@{
-    profile       = $Profile.ToLower()
-    workspaceFqdn = $WorkspaceFqdn
-    netscalerFqdn = $NetScalerFqdn
-    startedAt     = $StartedAt
-    completedAt   = $CompletedAt
-    sources       = $sources
+    profile        = $Profile.ToLower()
+    enabledPlugins = $EnabledPlugins
+    workspaceFqdn  = $WorkspaceFqdn
+    netscalerFqdn  = $NetScalerFqdn
+    startedAt      = $StartedAt
+    completedAt    = $CompletedAt
+    sources        = $sources
   }
   edge          = $null
   speed         = $null
@@ -545,6 +1020,8 @@ $report = [ordered]@{
     proxyPacUrl            = $pacUrl
     windowsAppVersion      = $winAppVer
     citrixWorkspaceVersion = $cwaVer
+    teamsOptimizationReady = $teamsOptReady
+    plugins                = $PluginTelemetry
     hostMode               = [bool]$HostMode
   }
   checks        = $Checks

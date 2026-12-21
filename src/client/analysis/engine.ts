@@ -95,8 +95,12 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     if (c.status === "fail") {
       score -= c.softCheck ? 8 : 22;
     } else if (c.status === "warn") {
-      // Cap cumulative soft/latency warnings so multiple elevated HTTPS probes do not over-penalize
-      const add = c.origin === "browser" && c.protocol === "TCP 443" ? 3 : 6;
+      // Cap cumulative soft/latency/plugin warnings so optional items do not over-penalize
+      const add = c.id.startsWith("L-PLUGIN-")
+        ? 4
+        : c.origin === "browser" && c.protocol === "TCP 443"
+          ? 3
+          : 6;
       softWarnPenalty = Math.min(18, softWarnPenalty + add);
     }
     if (c.tlsInspection === "inspected") {
@@ -321,7 +325,41 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
     });
   }
 
+  for (const pc of clientChecks.filter(
+    (c) => c.id.startsWith("L-PLUGIN-") && c.status === "warn",
+  )) {
+    const defaultDoc = pc.id.includes("ZOOM")
+      ? DOC_LINKS.zoomVdi
+      : pc.id.includes("TEAMS")
+        ? DOC_LINKS.teamsSlimCore
+        : pc.id.includes("WEBEX")
+          ? DOC_LINKS.webexVdi
+          : pc.id.includes("REMOTEDX")
+            ? DOC_LINKS.controlUpRemoteDx
+            : undefined;
+    priorityActions.push({
+      id: `ACT-${pc.id}`,
+      severity: "warn",
+      title: `${pc.name} needs attention`,
+      plainEnglish: pc.summary,
+      itRemediation:
+        pc.remediation ??
+        `Verify ${pc.name} installation, minimum version, and VDI virtual-channel registration.`,
+      docUrl: pc.docUrl ?? defaultDoc,
+      relatedCheckIds: [pc.id],
+    });
+  }
+
   for (const hc of hostChecks.filter((c) => c.status === "fail" || c.status === "warn")) {
+    const hostDoc = hc.id.includes("ZOOM")
+      ? DOC_LINKS.zoomVdi
+      : hc.id.includes("TEAMS")
+        ? DOC_LINKS.teamsSlimCore
+        : hc.id.includes("WEBEX")
+          ? DOC_LINKS.webexVdi
+          : hc.id.includes("REMOTEDX")
+            ? DOC_LINKS.controlUpRemoteDx
+            : DOC_LINKS.citrixHdxPlusW365;
     priorityActions.push({
       id: `ACT-${hc.id}`,
       severity: hc.status === "fail" ? "fail" : "warn",
@@ -329,7 +367,7 @@ export function analyzeScanReport(report: ScanReport): AnalysisResult {
       plainEnglish: hc.summary,
       itRemediation:
         hc.remediation ?? "Verify Cloud PC / VDA outbound firewall rules and Citrix HDX Plus agent registration.",
-      docUrl: hc.docUrl ?? DOC_LINKS.citrixHdxPlusW365,
+      docUrl: hc.docUrl ?? hostDoc,
       relatedCheckIds: [hc.id],
     });
   }

@@ -1,14 +1,16 @@
 import "./styles/main.css";
-import type {
-  AiAnalyzeResponse,
-  AiMode,
-  AnalysisResult,
-  DiagnosticCheck,
-  HealthResponse,
-  ProtocolProfile,
-  ScanReport,
-  SessionCreateResponse,
-  SessionGetResponse,
+import {
+  DEFAULT_ENABLED_PLUGINS,
+  type AiAnalyzeResponse,
+  type AiMode,
+  type AnalysisResult,
+  type DiagnosticCheck,
+  type HealthResponse,
+  type PluginCheckId,
+  type ProtocolProfile,
+  type ScanReport,
+  type SessionCreateResponse,
+  type SessionGetResponse,
 } from "../shared/types";
 import { validateCustomFqdn } from "../shared/fqdn";
 import { analyzeScanReport } from "./analysis/engine";
@@ -35,6 +37,7 @@ import { renderAiAndExportCard, type AiUiState } from "./ui/ai-panel";
 import {
   buildCompanionCommand,
   buildHomeOneLiner,
+  normalizePluginSelection,
   renderCompanionCard,
   type CompanionUiState,
 } from "./ui/companion-panel";
@@ -51,7 +54,7 @@ interface AppState {
   report: ScanReport | null;
   baselineReport: ScanReport | null;
   analysis: AnalysisResult | null;
-  tableFilter: "all" | "warnings" | "w365" | "citrix";
+  tableFilter: "all" | "warnings" | "w365" | "citrix" | "plugins";
   expandedCheckId: string | null;
   turnstileSiteKey: string;
   companion: CompanionUiState;
@@ -80,6 +83,7 @@ const state: AppState = {
   turnstileSiteKey: "",
   companion: {
     osTab: typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent) ? "macos" : "windows",
+    selectedPlugins: [...DEFAULT_ENABLED_PLUGINS],
     session: null,
     polling: false,
     mergedNotice: null,
@@ -415,6 +419,9 @@ function filterChecks(checks: DiagnosticCheck[]): DiagnosticCheck[] {
         c.category === "citrix_custom",
     );
   }
+  if (state.tableFilter === "plugins") {
+    return checks.filter((c) => c.category === "client_host" || c.id.includes("-PLUGIN-"));
+  }
   return checks;
 }
 
@@ -671,6 +678,7 @@ function render() {
                 <button type="button" class="filter-pill ${state.tableFilter === "warnings" ? "active" : ""}" data-filter="warnings">Warnings</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "w365" ? "active" : ""}" data-filter="w365">Windows 365</button>
                 <button type="button" class="filter-pill ${state.tableFilter === "citrix" ? "active" : ""}" data-filter="citrix">Citrix</button>
+                <button type="button" class="filter-pill ${state.tableFilter === "plugins" ? "active" : ""}" data-filter="plugins">Plugins &amp; Client</button>
               </div>
             </div>
             ${renderTable(checks)}
@@ -836,6 +844,20 @@ function wireEvents() {
     });
   });
 
+  document.querySelectorAll<HTMLInputElement>("[data-plugin-toggle]").forEach((input) => {
+    input.addEventListener("change", () => {
+      const id = input.dataset.pluginToggle as PluginCheckId;
+      const next = new Set(state.companion.selectedPlugins);
+      if (input.checked) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      state.companion.selectedPlugins = normalizePluginSelection(Array.from(next));
+      render();
+    });
+  });
+
   document.getElementById("btn-mint-session")?.addEventListener("click", () => {
     void mintCompanionSession();
   });
@@ -848,6 +870,7 @@ function wireEvents() {
       state.profile,
       state.workspaceFqdn,
       state.netscalerFqdn,
+      state.companion.selectedPlugins,
     );
     await navigator.clipboard.writeText(cmd);
     const shell = state.companion.osTab === "windows" ? "PowerShell" : "Terminal";
@@ -862,6 +885,7 @@ function wireEvents() {
       state.profile,
       state.workspaceFqdn,
       state.netscalerFqdn,
+      state.companion.selectedPlugins,
     );
     await navigator.clipboard.writeText(cmd);
     showToast("Copied manual command to clipboard.");

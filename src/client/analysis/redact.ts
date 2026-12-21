@@ -75,6 +75,13 @@ export function sanitizeReportForExport(report: ScanReport, redact: boolean): Sc
     if (clone.localClient.proxyPacUrl) {
       clone.localClient.proxyPacUrl = scrubFreeText(clone.localClient.proxyPacUrl, hostToScrub);
     }
+    if (clone.localClient.plugins) {
+      for (const info of Object.values(clone.localClient.plugins)) {
+        if (info?.detail) {
+          info.detail = scrubFreeText(info.detail, hostToScrub);
+        }
+      }
+    }
   }
 
   clone.checks = clone.checks.map((c) => ({

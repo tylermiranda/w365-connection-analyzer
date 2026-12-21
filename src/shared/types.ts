@@ -1,5 +1,29 @@
 export type ProtocolProfile = "all" | "w365" | "citrix";
 
+export type PluginCheckId = "zoom" | "teams" | "webex" | "remotedx";
+
+export const ALL_PLUGIN_CHECKS: readonly PluginCheckId[] = [
+  "zoom",
+  "teams",
+  "webex",
+  "remotedx",
+] as const;
+
+export const DEFAULT_ENABLED_PLUGINS: readonly PluginCheckId[] = [
+  "zoom",
+  "teams",
+] as const;
+
+export interface PluginDetectionInfo {
+  enabled: boolean;
+  installed: boolean;
+  version?: string | null;
+  registrations?: string[];
+  stagingReady?: boolean | null;
+  hostReady?: boolean | null;
+  detail?: string;
+}
+
 export type CheckOrigin = "browser" | "local_script" | "host_script" | "imported";
 
 export type CheckCategory =
@@ -99,6 +123,7 @@ export interface LocalClientTelemetry {
   windowsAppVersion?: string | null;
   citrixWorkspaceVersion?: string | null;
   teamsOptimizationReady?: boolean | null;
+  plugins?: Partial<Record<PluginCheckId, PluginDetectionInfo>>;
   hostMode?: boolean;
   vdaVersion?: string | null;
   rendezvousV2Enabled?: boolean | null;
@@ -107,6 +132,7 @@ export interface LocalClientTelemetry {
 
 export interface ScanContext {
   profile: ProtocolProfile;
+  enabledPlugins?: PluginCheckId[];
   workspaceFqdn?: string;
   netscalerFqdn?: string;
   startedAt: string;

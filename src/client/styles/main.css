@@ -997,6 +997,71 @@ input {
   border-bottom-color: var(--accent);
 }
 
+.plugin-picker {
+  margin-bottom: 12px;
+}
+
+.plugin-picker-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.plugin-picker-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.plugin-picker-hint {
+  font-size: 11px;
+  color: var(--quiet);
+}
+
+.plugin-pill-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.plugin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--well);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.plugin-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.plugin-pill.checked {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.plugin-pill input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+  width: 13px;
+  height: 13px;
+  cursor: pointer;
+}
+
 .cmd-box {
   position: relative;
   display: flex;

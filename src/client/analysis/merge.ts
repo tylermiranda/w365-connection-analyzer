@@ -34,6 +34,7 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
       ...base.context,
       ...incoming.context,
       profile: base.context.profile,
+      enabledPlugins: incoming.context.enabledPlugins ?? base.context.enabledPlugins,
       workspaceFqdn: incoming.context.workspaceFqdn || base.context.workspaceFqdn,
       netscalerFqdn: incoming.context.netscalerFqdn || base.context.netscalerFqdn,
       completedAt: incoming.context.completedAt || new Date().toISOString(),
@@ -43,7 +44,17 @@ export function mergeReports(base: ScanReport | null, incoming: ScanReport): Sca
     speed: incoming.speed ?? base.speed,
     webrtc: incoming.webrtc ?? base.webrtc,
     localClient: incoming.localClient
-      ? { ...(base.localClient ?? {}), ...incoming.localClient }
+      ? {
+          ...(base.localClient ?? {}),
+          ...incoming.localClient,
+          plugins:
+            base.localClient?.plugins || incoming.localClient.plugins
+              ? {
+                  ...(base.localClient?.plugins ?? {}),
+                  ...(incoming.localClient.plugins ?? {}),
+                }
+              : undefined,
+        }
       : base.localClient,
     checks: Array.from(byId.values()),
   };
@@ -332,6 +343,35 @@ export function buildItMarkdownSummary(
       lines.push(
         `- **Installed Clients**: Windows App ${lc.windowsAppVersion ?? "Not found"} | Citrix Workspace ${lc.citrixWorkspaceVersion ?? "Not found"}`,
       );
+    }
+    if (lc.plugins && Object.keys(lc.plugins).length > 0) {
+      const pluginSummary = Object.entries(lc.plugins)
+        .map(([key, info]) => {
+          if (!info) return null;
+          const label =
+            key === "zoom"
+              ? "Zoom VDI"
+              : key === "teams"
+                ? "Teams SlimCore"
+                : key === "webex"
+                  ? "Webex VDI"
+                  : key === "remotedx"
+                    ? "RemoteDX"
+                    : key;
+          const stateText = info.installed
+            ? info.version
+              ? `v${info.version}`
+              : "Installed"
+            : info.stagingReady
+              ? "Ready (on-demand MSIX)"
+              : "Not found";
+          return `${label}: ${stateText}`;
+        })
+        .filter(Boolean)
+        .join(" | ");
+      if (pluginSummary) {
+        lines.push(`- **VDI Plugins**: ${pluginSummary}`);
+      }
     }
   }
 
