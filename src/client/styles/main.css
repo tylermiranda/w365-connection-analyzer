@@ -430,11 +430,24 @@ input {
   border-right: 1px solid var(--border);
 }
 
+.verdict-title-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
 .verdict-title-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 12px;
+  min-width: 0;
+}
+
+.verdict-export-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -1320,6 +1333,27 @@ input {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 8px;
+}
+
+.export-bundle-btn {
+  grid-column: 1 / -1;
+  min-height: 38px;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.export-bundle-sub {
+  font-size: 11px;
+  font-weight: 500;
+  opacity: 0.85;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+[data-theme="dark"] .export-bundle-sub {
+  background: rgba(9, 9, 11, 0.18);
 }
 
 .toast {

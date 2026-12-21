@@ -215,6 +215,7 @@ export function renderVerdictAndSchematic(
   analysis: AnalysisResult | null,
   isRunning: boolean,
   activeProfile: ProtocolProfile = "citrix",
+  opts?: { isExportingBundle?: boolean },
 ): string {
   const effectiveProfile: ProtocolProfile = report?.context.profile ?? activeProfile;
   const hasW365Checks = Boolean(report?.checks.some((c) => !c.hostOnly && c.category === "w365_native"));
@@ -335,13 +336,30 @@ export function renderVerdictAndSchematic(
       ? "Windows 365 Native Transport Schematic (click any hop to filter checks)"
       : "Citrix Gateway Transport Schematic (click any hop to filter checks)";
 
+  const isExporting = Boolean(opts?.isExportingBundle);
+  const canExport = Boolean(report && analysis && !isRunning);
+
   return `
     <section class="verdict-sheet" data-tour-target="verdict" aria-label="Readiness summary and connection schematic">
       <div class="verdict-top">
         <div class="verdict-summary">
-          <div class="verdict-title-row">
-            <span class="status-dot ${dotClass}"></span>
-            <h2 class="verdict-headline">${escapeHtml(headline)}</h2>
+          <div class="verdict-title-bar">
+            <div class="verdict-title-row">
+              <span class="status-dot ${dotClass}"></span>
+              <h2 class="verdict-headline">${escapeHtml(headline)}</h2>
+            </div>
+            ${
+              canExport
+                ? `<button type="button" class="btn btn-secondary btn-sm verdict-export-btn" id="btn-verdict-export-bundle" data-export-bundle ${isExporting ? "disabled" : ""} title="Download a ZIP containing a print-ready PDF report plus verbose JSON and Markdown for AI agents">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                      <polyline points="7 10 12 15 17 10"/>
+                      <line x1="12" y1="15" x2="12" y2="3"/>
+                    </svg>
+                    <span>${isExporting ? "Exporting..." : "Export ZIP"}</span>
+                  </button>`
+                : ""
+            }
           </div>
           ${provenanceHtml}
           <div class="verdict-badges">

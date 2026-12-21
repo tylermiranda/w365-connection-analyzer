@@ -7,6 +7,7 @@ export interface AiUiState {
   redactAiAndShare: boolean;
   lastResponse: AiAnalyzeResponse | null;
   budgetRemainingPct: number | null;
+  exportingBundle?: boolean;
 }
 
 function escapeHtml(s: string): string {
@@ -114,7 +115,7 @@ export function renderAiAndExportCard(
       <div class="toggle-row">
         <div>
           <div style="font-weight:600;">Redact public IP &amp; hostname</div>
-          <div style="font-size:11.5px; color:var(--quiet);">Applies to Workers AI and Share Links (ON by default)</div>
+          <div style="font-size:11.5px; color:var(--quiet);">Applies to Workers AI, Share Links, and Exports (ON by default)</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="toggle-redact" ${state.redactAiAndShare ? "checked" : ""} />
@@ -123,7 +124,16 @@ export function renderAiAndExportCard(
       </div>
 
       <div class="export-grid">
-        <button type="button" class="btn btn-primary btn-sm" id="btn-copy-it" ${!hasScan ? "disabled" : ""}>Copy IT Summary</button>
+        <button type="button" class="btn btn-primary btn-sm export-bundle-btn" id="btn-export-bundle" data-export-bundle ${!hasScan || state.exportingBundle ? "disabled" : ""}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span>${state.exportingBundle ? "Building PDF &amp; ZIP..." : "Export Report (.zip)"}</span>
+          <span class="export-bundle-sub">PDF + Agent JSON/MD</span>
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-it" ${!hasScan ? "disabled" : ""}>Copy IT Summary</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-share-link" ${!hasScan ? "disabled" : ""}>Share Redacted Link</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-download-json" ${!hasScan ? "disabled" : ""}>Download JSON</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-download-csv" ${!hasScan ? "disabled" : ""}>Download CSV</button>

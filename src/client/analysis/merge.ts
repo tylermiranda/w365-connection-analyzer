@@ -626,7 +626,15 @@ export function parseImportedScanJson(raw: unknown): ScanReport {
     throw new Error("Expected a JSON object.");
   }
 
-  const obj = raw as Record<string, unknown>;
+  const rawObj = raw as Record<string, unknown>;
+  // Seamlessly unwrap exported Agent Diagnostic Bundle (agent-report.json)
+  const obj =
+    rawObj.schemaVersion === "1.0-agent-bundle" &&
+    rawObj.rawScanReport &&
+    typeof rawObj.rawScanReport === "object" &&
+    !Array.isArray(rawObj.rawScanReport)
+      ? (rawObj.rawScanReport as Record<string, unknown>)
+      : rawObj;
 
   // Native w365check v1.0 schema — validate and normalize all fields strictly
   if (obj.schemaVersion === "1.0" && Array.isArray(obj.checks) && obj.context && typeof obj.context === "object" && !Array.isArray(obj.context)) {

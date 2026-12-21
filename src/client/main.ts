@@ -118,6 +118,7 @@ interface AppState {
   ai: AiUiState;
   feedback: FeedbackUiState;
   tipAmount: TipAmountOption;
+  isExportingBundle: boolean;
   toast: string | null;
 }
 
@@ -183,6 +184,7 @@ const state: AppState = {
     redactAiAndShare: true,
     lastResponse: null,
     budgetRemainingPct: null,
+    exportingBundle: false,
   },
   feedback: {
     open: false,
@@ -198,6 +200,7 @@ const state: AppState = {
     fallbackUrl: null,
   },
   tipAmount: 5,
+  isExportingBundle: false,
   toast: null,
 };
 
@@ -1320,7 +1323,9 @@ function render() {
         ${renderLiveScanStage(state.scanStages, state.isRunning)}
       </div>
 
-      ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning, state.profile)}
+      ${renderVerdictAndSchematic(state.report, state.analysis, state.isRunning, state.profile, {
+        isExportingBundle: state.isExportingBundle,
+      })}
 
       ${renderPopGlobePanel(state.report, state.analysis, state.globeRouteFilter, state.globeFocusNode, state.globeProjection, state.profile)}
 
@@ -1462,7 +1467,58 @@ function downloadFile(filename: string, content: string, mime: string) {
   a.href = url;
   a.download = filename;
   a.click();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadBinaryFile(filename: string, bytes: Uint8Array, mime: string) {
+  const blob = new Blob([bytes as BlobPart], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportReportBundle() {
+  if (!state.report || !state.analysis || state.isExportingBundle) return;
+
+  const globeSnapshot = globeController.captureSnapshot();
+  state.isExportingBundle = true;
+  state.ai.exportingBundle = true;
+  render();
+
+  try {
+    const { createExportZipBundle } = await import("./export/zip-bundle");
+    const aiOutput =
+      state.ai.lastResponse?.ok && state.ai.lastResponse.content
+        ? {
+            mode: state.ai.tab,
+            content: state.ai.lastResponse.content,
+            model: state.ai.lastResponse.model,
+            cached: state.ai.lastResponse.cached,
+          }
+        : null;
+
+    const built = createExportZipBundle({
+      report: state.report,
+      analysis: state.analysis,
+      redact: state.ai.redactAiAndShare,
+      baselineReport: state.baselineReport,
+      aiOutput,
+      globeSnapshot,
+    });
+
+    downloadBinaryFile(built.filename, built.zipBytes, "application/zip");
+    sendTelemetry({ eventType: "export_action", outcome: "export_bundle" });
+    showToast(`Exported ${built.filename} (PDF + Agent JSON & Markdown).`);
+  } catch (err) {
+    showToast(err instanceof Error ? `Export failed: ${err.message}` : "Could not generate export bundle.");
+  } finally {
+    state.isExportingBundle = false;
+    state.ai.exportingBundle = false;
+    render();
+  }
 }
 
 function wireEvents() {
@@ -1857,6 +1913,12 @@ function wireEvents() {
 
   document.getElementById("btn-allclear-share")?.addEventListener("click", () => {
     void copyShareLink();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-export-bundle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void exportReportBundle();
+    });
   });
 
   document.getElementById("btn-download-json")?.addEventListener("click", () => {

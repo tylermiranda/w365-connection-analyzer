@@ -1030,6 +1030,7 @@ export function renderAllClearBanner(
         }
       </div>
       <div class="all-clear-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="btn-allclear-export" data-export-bundle>Export Report (.zip)</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-allclear-copy-it">Copy IT Summary</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btn-allclear-share">Share Redacted Link</button>
       </div>

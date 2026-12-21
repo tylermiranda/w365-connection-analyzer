@@ -293,6 +293,30 @@ export class GlobeController {
     this.draw();
   }
 
+  public captureSnapshot(): {
+    dataUrl: string;
+    width: number;
+    height: number;
+    projectionMode: MapProjectionMode;
+  } | null {
+    if (!this.canvas || this.canvas.width <= 0 || this.canvas.height <= 0) {
+      return null;
+    }
+    try {
+      this.draw();
+      const dataUrl = this.canvas.toDataURL("image/png");
+      if (!dataUrl.startsWith("data:image/png;base64,")) return null;
+      return {
+        dataUrl,
+        width: this.canvas.width,
+        height: this.canvas.height,
+        projectionMode: this.projectionMode,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   public destroy(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);

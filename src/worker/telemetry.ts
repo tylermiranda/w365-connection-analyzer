@@ -38,7 +38,13 @@ const ALLOWED_OS = new Set<OsFamily>(["windows", "macos", "linux", "ios", "andro
 const ALLOWED_BROWSER = new Set<BrowserFamily>(["edge", "chrome", "safari", "firefox", "other"]);
 const ALLOWED_UDP_STATE = new Set<UdpProbeState>(["pass", "warn", "fail", "untested"]);
 const ALLOWED_STATUS = new Set<CheckStatus>(["pass", "warn", "fail", "info", "skipped"]);
-const ALLOWED_EXPORT_OUTCOMES = new Set(["copy_it", "share_link", "download_json", "download_csv"]);
+const ALLOWED_EXPORT_OUTCOMES = new Set([
+  "copy_it",
+  "share_link",
+  "download_json",
+  "download_csv",
+  "export_bundle",
+]);
 const CHECK_ID_PATTERN = /^[BLC]-[A-Z0-9-]{2,32}$/;
 const SAFE_CODE_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
 
