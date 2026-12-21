@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AiScanSnapshot } from "../src/shared/types";
+import { clearAccessJwksCache, verifyCloudflareAccessJwt } from "../src/worker/access";
 import { estimateNeurons, handleAnalyze } from "../src/worker/ai";
 import {
   handleEdge,
@@ -462,7 +463,8 @@ function makeEnv(overrides: Partial<WorkerEnv> = {}): {
     APP_ORIGIN: TEST_ORIGIN,
     GITHUB_REPO: "tylermiranda/w365-connection-analyzer",
     GITHUB_ISSUES_TOKEN: "github_pat_test_token",
-    STATS_ADMIN_TOKEN: "super-secret-admin-stats-token",
+    CF_ACCESS_TEAM_DOMAIN: "https://example-team.cloudflareaccess.com",
+    CF_ACCESS_AUD: "test-access-aud-tag-123456",
     ...overrides,
   };
   return { env, mock, aiRunSpy };
@@ -1223,9 +1225,62 @@ describe("Worker Feedback -> GitHub Issues Endpoint", () => {
   });
 });
 
-describe("Anonymous Telemetry & Protected /api/stats", () => {
-  it("ingests enum-validated telemetry, upserts check_daily_stats, and guards /api/stats with Bearer token", async () => {
+function toBase64Url(input: Uint8Array | string): string {
+  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function createTestRsaKey(kid: string) {
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  );
+  const publicJwk = (await crypto.subtle.exportKey("jwk", keyPair.publicKey)) as JsonWebKey & {
+    kid?: string;
+    alg?: string;
+    use?: string;
+  };
+  publicJwk.kid = kid;
+  publicJwk.alg = "RS256";
+  publicJwk.use = "sig";
+  return { privateKey: keyPair.privateKey, publicJwk };
+}
+
+async function signTestJwt(
+  privateKey: CryptoKey,
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+): Promise<string> {
+  const encodedHeader = toBase64Url(JSON.stringify(header));
+  const encodedPayload = toBase64Url(JSON.stringify(payload));
+  const signingInput = new TextEncoder().encode(`${encodedHeader}.${encodedPayload}`);
+  const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", privateKey, signingInput);
+  return `${encodedHeader}.${encodedPayload}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+describe("Anonymous Telemetry & Cloudflare Access Protected /api/stats", () => {
+  it("ingests enum-validated telemetry, upserts check_daily_stats, and verifies CF Access JWTs", async () => {
+    clearAccessJwksCache();
     const { env } = makeEnv();
+    const key1 = await createTestRsaKey("kid-v1");
+    const key2 = await createTestRsaKey("kid-v2");
+    let activeKeys = [key1.publicJwk];
+    const jwksFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ keys: activeKeys }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ) as unknown as typeof fetch;
 
     const telRes = await handleTelemetry(
       new Request(`${TEST_ORIGIN}/api/telemetry`, {
@@ -1271,22 +1326,46 @@ describe("Anonymous Telemetry & Protected /api/stats", () => {
     );
     expect(errRes.status).toBe(202);
 
-    const unauth = await handleStats(new Request(`${TEST_ORIGIN}/api/stats?days=7`), env);
+    // Fails closed with 503 when CF Access vars are missing
+    const unconfigured = await handleStats(
+      new Request(`${TEST_ORIGIN}/api/stats?days=7`),
+      makeEnv({ CF_ACCESS_TEAM_DOMAIN: "", CF_ACCESS_AUD: "" }).env,
+      jwksFetch,
+    );
+    expect(unconfigured.status).toBe(503);
+
+    // Missing Cf-Access-Jwt-Assertion returns 401 even if legacy Bearer header is sent
+    const unauth = await handleStats(
+      new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
+        headers: { Authorization: "Bearer legacy-token-should-not-work" },
+      }),
+      env,
+      jwksFetch,
+    );
     expect(unauth.status).toBe(401);
 
-    const wrongTok = await handleStats(
-      new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
-        headers: { Authorization: "Bearer wrong-token" },
-      }),
-      env,
-    );
-    expect(wrongTok.status).toBe(401);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const baseClaims = {
+      iss: env.CF_ACCESS_TEAM_DOMAIN,
+      aud: [env.CF_ACCESS_AUD],
+      exp: nowSec + 300,
+      iat: nowSec - 10,
+      nbf: nowSec - 10,
+      type: "app",
+    };
 
+    // Valid interactive user JWT returns 200 and full stats summary
+    const userJwt = await signTestJwt(
+      key1.privateKey,
+      { alg: "RS256", kid: "kid-v1", typ: "JWT" },
+      { ...baseClaims, sub: "user-123", email: "tyler@example.com" },
+    );
     const okRes = await handleStats(
       new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
-        headers: { Authorization: "Bearer super-secret-admin-stats-token" },
+        headers: { "Cf-Access-Jwt-Assertion": userJwt },
       }),
       env,
+      jwksFetch,
     );
     expect(okRes.status).toBe(200);
     const stats = (await okRes.json()) as {
@@ -1305,5 +1384,93 @@ describe("Anonymous Telemetry & Protected /api/stats", () => {
     expect(stats.checkHealth[0].failCount).toBe(1);
     expect(stats.checkHealth[0].tlsInspectedCount).toBe(1);
     expect(stats.recentErrors[0].errorCode).toBe("js_typeerror");
+
+    // Valid Cloudflare Access Service Token JWT (empty sub, no email, common_name set) succeeds
+    const serviceJwt = await signTestJwt(
+      key1.privateKey,
+      { alg: "RS256", kid: "kid-v1", typ: "JWT" },
+      { ...baseClaims, sub: "", common_name: "svc-client-id.access" },
+    );
+    const svcRes = await handleStats(
+      new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
+        headers: { "Cf-Access-Jwt-Assertion": serviceJwt },
+      }),
+      env,
+      jwksFetch,
+    );
+    expect(svcRes.status).toBe(200);
+
+    // JWKS cache refresh on key rotation (unknown kid triggers 1 fresh JWKS fetch)
+    activeKeys = [key2.publicJwk];
+    const rotatedJwt = await signTestJwt(
+      key2.privateKey,
+      { alg: "RS256", kid: "kid-v2", typ: "JWT" },
+      { ...baseClaims, sub: "user-123", email: "tyler@example.com" },
+    );
+    const rotatedRes = await handleStats(
+      new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
+        headers: { "Cf-Access-Jwt-Assertion": rotatedJwt },
+      }),
+      env,
+      jwksFetch,
+    );
+    expect(rotatedRes.status).toBe(200);
+    expect(jwksFetch).toHaveBeenCalledTimes(2);
+
+    // Rejects wrong aud, wrong iss, expired exp, future nbf, tampered signature, and non-RS256 alg
+    const wrongAud = await signTestJwt(
+      key2.privateKey,
+      { alg: "RS256", kid: "kid-v2" },
+      { ...baseClaims, aud: ["other-aud"] },
+    );
+    const wrongIss = await signTestJwt(
+      key2.privateKey,
+      { alg: "RS256", kid: "kid-v2" },
+      { ...baseClaims, iss: "https://evil.cloudflareaccess.com" },
+    );
+    const expired = await signTestJwt(
+      key2.privateKey,
+      { alg: "RS256", kid: "kid-v2" },
+      { ...baseClaims, exp: nowSec - 120 },
+    );
+    const futureNbf = await signTestJwt(
+      key2.privateKey,
+      { alg: "RS256", kid: "kid-v2" },
+      { ...baseClaims, nbf: nowSec + 300 },
+    );
+    const wrongAlg = await signTestJwt(
+      key2.privateKey,
+      { alg: "none", kid: "kid-v2" },
+      baseClaims,
+    );
+    const tampered = `${rotatedJwt.slice(0, -4)}AAAA`;
+
+    for (const badToken of [wrongAud, wrongIss, expired, futureNbf, wrongAlg, tampered]) {
+      const r = await handleStats(
+        new Request(`${TEST_ORIGIN}/api/stats?days=7`, {
+          headers: { "Cf-Access-Jwt-Assertion": badToken },
+        }),
+        env,
+        jwksFetch,
+      );
+      expect(r.status).toBe(401);
+    }
+
+    // Strict local dev bypass works ONLY on localhost with dummy Turnstile secret
+    const devEnv = makeEnv({ CF_ACCESS_DEV_BYPASS: "true" }).env;
+    const localOk = await verifyCloudflareAccessJwt(
+      new Request("http://127.0.0.1:8787/api/stats"),
+      devEnv,
+      jwksFetch,
+    );
+    expect(localOk.ok).toBe(true);
+
+    const prodHostBlocked = await verifyCloudflareAccessJwt(
+      new Request(`${TEST_ORIGIN}/api/stats`),
+      devEnv,
+      jwksFetch,
+    );
+    expect(prodHostBlocked.ok).toBe(false);
+    if (!prodHostBlocked.ok) expect(prodHostBlocked.status).toBe(401);
   });
 });

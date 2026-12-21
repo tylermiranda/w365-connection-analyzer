@@ -1448,7 +1448,7 @@ async function bootstrap() {
   applyTheme();
   registerErrorTelemetry();
 
-  if (window.location.pathname === "/stats") {
+  if (window.location.pathname === "/stats" || window.location.pathname === "/stats/") {
     mountStatsPage(state.theme, (nextTheme) => {
       state.theme = nextTheme;
       applyTheme();

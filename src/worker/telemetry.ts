@@ -16,9 +16,9 @@ import {
   jsonResponse,
   normalizeRateLimitIp,
   readRequestTextBounded,
-  timingSafeEqual,
   type WorkerEnv,
 } from "./edge";
+import { verifyCloudflareAccessJwt } from "./access";
 import { sha256Hex } from "./sessions";
 
 const MAX_TELEMETRY_BYTES = 8_192;
@@ -301,18 +301,14 @@ function buildDayList(days: number, now = new Date()): string[] {
   return list;
 }
 
-export async function handleStats(request: Request, env: WorkerEnv): Promise<Response> {
-  const expectedToken = (env.STATS_ADMIN_TOKEN ?? "").trim();
-  if (!expectedToken) {
-    return jsonResponse({ ok: false, error: "Stats endpoint is not configured." }, 503);
-  }
-
-  const authHeader = request.headers.get("Authorization") ?? "";
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  const providedToken = match?.[1]?.trim() ?? "";
-
-  if (!providedToken || !timingSafeEqual(providedToken, expectedToken)) {
-    return jsonResponse({ ok: false, error: "Unauthorized." }, 401);
+export async function handleStats(
+  request: Request,
+  env: WorkerEnv,
+  jwksFetch?: typeof fetch,
+): Promise<Response> {
+  const auth = await verifyCloudflareAccessJwt(request, env, jwksFetch);
+  if (!auth.ok) {
+    return jsonResponse({ ok: false, error: auth.error }, auth.status);
   }
 
   const url = new URL(request.url);

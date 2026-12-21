@@ -22,7 +22,9 @@ export interface WorkerEnv {
   APP_ORIGIN?: string;
   GITHUB_REPO?: string;
   GITHUB_ISSUES_TOKEN?: string;
-  STATS_ADMIN_TOKEN?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
+  CF_ACCESS_DEV_BYPASS?: string;
   OPENBOT_WEBHOOK_URL?: string;
   OPENBOT_WEBHOOK_SECRET?: string;
 }

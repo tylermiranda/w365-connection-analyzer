@@ -1,12 +1,10 @@
 import type { StatsSummaryResponse } from "../../shared/types";
 import { REPO_URL } from "../config";
 
-const TOKEN_STORAGE_KEY = "w365check-stats-token";
-
 interface StatsPageState {
-  token: string;
   windowDays: 7 | 30 | 90;
   loading: boolean;
+  sessionExpired: boolean;
   error: string | null;
   data: StatsSummaryResponse | null;
   theme: "light" | "dark";
@@ -122,29 +120,28 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
   document.title = "Stats Admin | W365 Connection Analyzer";
 
   const state: StatsPageState = {
-    token:
-      typeof sessionStorage !== "undefined" ? (sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? "") : "",
     windowDays: 30,
-    loading: false,
+    loading: true,
+    sessionExpired: false,
     error: null,
     data: null,
     theme: initialTheme,
   };
 
   async function loadStats() {
-    if (!state.token.trim()) return;
     state.loading = true;
+    state.sessionExpired = false;
     state.error = null;
     render();
     try {
       const res = await fetch(`/api/stats?days=${state.windowDays}`, {
-        headers: { Authorization: `Bearer ${state.token.trim()}` },
+        credentials: "same-origin",
         cache: "no-store",
+        redirect: "manual",
       });
-      if (res.status === 401) {
-        sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-        state.data = null;
-        state.error = "Invalid admin stats token.";
+      if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
+        state.sessionExpired = true;
+        state.error = "Your Cloudflare Access session expired or is unauthorized. Re-authenticate to continue.";
         return;
       }
       if (!res.ok) {
@@ -153,7 +150,6 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
         return;
       }
       state.data = (await res.json()) as StatsSummaryResponse;
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, state.token.trim());
     } catch {
       state.error = "Could not reach /api/stats.";
     } finally {
@@ -187,25 +183,38 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
     `;
   }
 
-  function renderLocked(): string {
+  function renderStatusView(): string {
+    if (state.loading && !state.error) {
+      return `
+        ${renderHeader()}
+        <main class="container" style="max-width:480px; padding-top:72px;">
+          <div class="rail-card">
+            <h1 style="margin:0 0 8px; font-size:22px; letter-spacing:-0.02em;">Loading Admin Stats</h1>
+            <p style="margin:0; font-size:13.5px; color:var(--muted);">
+              Fetching anonymous aggregate diagnostics protected by Cloudflare Access...
+            </p>
+          </div>
+        </main>
+      `;
+    }
     return `
       ${renderHeader()}
       <main class="container" style="max-width:480px; padding-top:72px;">
         <div class="rail-card">
-          <h1 style="margin:0 0 8px; font-size:22px; letter-spacing:-0.02em;">Admin Stats Unlock</h1>
+          <h1 style="margin:0 0 8px; font-size:22px; letter-spacing:-0.02em;">
+            ${state.sessionExpired ? "Cloudflare Access Session Required" : "Unable to Load Stats"}
+          </h1>
           <p style="margin:0 0 16px; font-size:13.5px; color:var(--muted);">
-            Enter the <span class="mono">STATS_ADMIN_TOKEN</span> to view anonymous aggregate diagnostics, endpoint reliability, AI guardrail blocks, and feedback volume. Stored in <span class="mono">sessionStorage</span> only.
+            ${escapeHtml(state.error ?? "Could not load admin statistics.")}
           </p>
-          <form id="stats-unlock-form" style="display:flex; flex-direction:column; gap:12px;">
-            <div class="field-group">
-              <label for="stats-token-input">Admin Token</label>
-              <input id="stats-token-input" type="password" autocomplete="off" required placeholder="Paste STATS_ADMIN_TOKEN" value="${escapeHtml(state.token)}" />
-            </div>
-            ${state.error ? `<div class="field-error">${escapeHtml(state.error)}</div>` : ""}
-            <button type="submit" class="btn btn-primary" ${state.loading ? "disabled" : ""}>
-              ${state.loading ? "Verifying..." : "Unlock Dashboard"}
-            </button>
-          </form>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            ${
+              state.sessionExpired
+                ? `<button type="button" class="btn btn-primary" id="btn-stats-reauth">Re-authenticate via Cloudflare Access</button>`
+                : `<button type="button" class="btn btn-primary" id="btn-stats-retry">Retry</button>`
+            }
+            <a href="/" class="btn btn-ghost">Back to Analyzer</a>
+          </div>
         </div>
       </main>
     `;
@@ -235,11 +244,18 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
                 .join("")}
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-stats-refresh" ${state.loading ? "disabled" : ""}>Refresh</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-stats-logout">Lock</button>
+            <a href="/cdn-cgi/access/logout" class="btn btn-ghost btn-sm">Sign out</a>
           </div>
         </div>
 
-        ${state.error ? `<div class="feedback-error-box" style="margin-bottom:18px;">${escapeHtml(state.error)}</div>` : ""}
+        ${
+          state.error
+            ? `<div class="feedback-error-box" style="margin-bottom:18px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+                <span>${escapeHtml(state.error)}</span>
+                ${state.sessionExpired ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-stats-reauth">Re-authenticate</button>` : ""}
+              </div>`
+            : ""
+        }
 
         <section class="verdict-sheet" style="margin-bottom:24px;">
           <div class="metrics-strip" style="grid-template-columns: repeat(5, minmax(0, 1fr));">
@@ -455,10 +471,11 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
       render();
     });
 
-    document.getElementById("stats-unlock-form")?.addEventListener("submit", (e) => {
-      e.preventDefault();
-      const input = document.getElementById("stats-token-input") as HTMLInputElement | null;
-      state.token = input?.value ?? "";
+    document.getElementById("btn-stats-reauth")?.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    document.getElementById("btn-stats-retry")?.addEventListener("click", () => {
       void loadStats();
     });
 
@@ -475,25 +492,14 @@ export function mountStatsPage(initialTheme: "light" | "dark", applyTheme: (t: "
     document.getElementById("btn-stats-refresh")?.addEventListener("click", () => {
       void loadStats();
     });
-
-    document.getElementById("btn-stats-logout")?.addEventListener("click", () => {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-      state.token = "";
-      state.data = null;
-      state.error = null;
-      render();
-    });
   }
 
   function render() {
     const app = document.getElementById("app");
     if (!app) return;
-    app.innerHTML = state.data ? renderDashboard(state.data) : renderLocked();
+    app.innerHTML = state.data ? renderDashboard(state.data) : renderStatusView();
     wire();
   }
 
-  render();
-  if (state.token) {
-    void loadStats();
-  }
+  void loadStats();
 }

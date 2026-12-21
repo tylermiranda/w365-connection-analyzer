@@ -3,7 +3,11 @@ TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA
 IP_HASH_SALT=local-dev-salt-change-in-production
 
 # Optional local testing secrets (set in production via `wrangler secret put`)
-# STATS_ADMIN_TOKEN=generate-with-openssl-rand-hex-32
+# Cloudflare Access JWT verification for /api/stats (set as Worker secrets in production)
+# CF_ACCESS_TEAM_DOMAIN=https://your-team.cloudflareaccess.com
+# CF_ACCESS_AUD=your-access-application-aud-tag
+# Local wrangler dev only (ignored outside localhost + dummy Turnstile secret)
+# CF_ACCESS_DEV_BYPASS=true
 # GITHUB_ISSUES_TOKEN=github_pat_scoped_to_issues_read_write_only
 # OPENBOT_WEBHOOK_URL=https://signal.openbot.run/v1/webhooks/your-route-id
 # OPENBOT_WEBHOOK_SECRET=whsec_your_standard_webhooks_secret
