@@ -111,6 +111,27 @@ def version_at_least(actual, minimum):
     m += [0] * (n - len(m))
     return a >= m
 
+def normalize_cwa_version(ver):
+    if not ver:
+        return []
+    parts = [int(x) for x in re.findall(r"\d+", ver)]
+    if not parts:
+        return []
+    first = parts[0]
+    if 1900 <= first <= 9912 and 1 <= (first % 100) <= 12:
+        return [first // 100, first % 100, *parts[1:]]
+    return parts
+
+def cwa_version_at_least(actual, minimum):
+    a = normalize_cwa_version(actual)
+    m = normalize_cwa_version(minimum)
+    if not a or not m:
+        return False
+    n = max(len(a), len(m))
+    a += [0] * (n - len(a))
+    m += [0] * (n - len(m))
+    return a >= m
+
 def read_plist_version(plist_path):
     if not plist_path or not os.path.exists(plist_path):
         return None
@@ -370,8 +391,8 @@ def probe_macos_plugins():
         if scope_citrix and (has_cwa or profile == "citrix"):
             if not has_cwa:
                 issues.append("Citrix Workspace for Mac (>= 2508.10) not detected")
-            elif not version_at_least(cwa_ver, "2508.10"):
-                issues.append(f"Citrix Workspace v{cwa_ver} is below SlimCore Mac minimum 2508.10")
+            elif not cwa_version_at_least(cwa_ver, "2508.10"):
+                issues.append(f"Citrix Workspace v{cwa_ver} is below SlimCore Mac minimum 2508.10 (25.08.10)")
             if not os.path.exists("/Applications/Utilities/MsTeamsVdi.Plugin.app"):
                 issues.append("MsTeamsVdi.Plugin.app missing from /Applications/Utilities")
             elif teams_plugin_ver and not version_at_least(teams_plugin_ver, "2025.49"):

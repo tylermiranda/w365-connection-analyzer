@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { analyzeScanReport } from "../src/client/analysis/engine";
 import {
@@ -627,5 +630,90 @@ describe("Security Audit Hardening Regressions", () => {
     expect(md).not.toContain("192.168.50.1");
     expect(md).not.toContain("CORP-LT-402");
     expect(md).not.toContain("203.0.113.88");
+  });
+});
+
+function runMacTeamsSlimCoreCheck(cwaVersion: string, teamsPluginVersion = "2026.35.01.1") {
+  const shPath = resolve(process.cwd(), "public/scripts/w365check.sh");
+  const shSource = readFileSync(shPath, "utf8");
+  const startMarker = "<<'PYEOF'\n";
+  const endMarker = "\nPYEOF";
+  const startIdx = shSource.indexOf(startMarker);
+  const endIdx = shSource.indexOf(endMarker, startIdx + startMarker.length);
+  if (startIdx < 0 || endIdx < 0) {
+    throw new Error("Could not locate embedded Python block in public/scripts/w365check.sh");
+  }
+  const pyFull = shSource.slice(startIdx + startMarker.length, endIdx);
+  const cutoff = pyFull.indexOf("\nif dry_run:");
+  if (cutoff < 0) {
+    throw new Error("Could not locate dry_run entrypoint in embedded Python block");
+  }
+  const pyDefs = pyFull.slice(0, cutoff);
+
+  const harness = `
+import json, os, sys
+script_defs = sys.stdin.read()
+sys.argv = ["w365check.sh", "citrix", "teams", "", "", "1", "/dev/null"]
+ns = {}
+exec(compile(script_defs, "w365check.sh", "exec"), ns)
+ns["cwa_ver"] = ${JSON.stringify(cwaVersion)}
+ns["win_app_ver"] = None
+ns["win_app_is_mas"] = False
+ns["read_plist_version"] = lambda p: ${JSON.stringify(teamsPluginVersion)} if "MsTeamsVdi.Plugin.app" in (p or "") else None
+orig_exists = os.path.exists
+ns["os"].path.exists = lambda p: True if p == "/Applications/Utilities/MsTeamsVdi.Plugin.app" else orig_exists(p)
+ns["probe_macos_plugins"]()
+teams_check = next(c for c in ns["checks"] if c["id"] == "L-PLUGIN-TEAMS-SLIMCORE")
+print(json.dumps(teams_check))
+`;
+
+  const stdout = execFileSync("python3", ["-c", harness], {
+    input: pyDefs,
+    encoding: "utf8",
+  });
+  return JSON.parse(stdout) as { status: string; summary: string };
+}
+
+describe("Citrix Workspace Version Parsing (macOS SlimCore & HDX Direct)", () => {
+  it("accepts dotted macOS Citrix Workspace versions >= 2508.10 (including 26.09.0 and 25.08.10)", () => {
+    for (const ver of ["26.09.0", "25.08.10", "25.08.10.22", "25.11.0", "25.8.10", "2508.10", "2609"]) {
+      const check = runMacTeamsSlimCoreCheck(ver);
+      expect(check.status, `Expected CWA ${ver} to pass SlimCore check, got: ${check.summary}`).toBe("pass");
+      expect(check.summary).not.toContain("below SlimCore Mac minimum");
+    }
+  });
+
+  it("warns on macOS Citrix Workspace versions below 2508.10 (e.g. 25.08.0, 25.07.0, 24.11.0)", () => {
+    for (const ver of ["25.08.0", "25.08.9", "25.07.0", "24.11.0", "25.8.9", "2508.0"]) {
+      const check = runMacTeamsSlimCoreCheck(ver);
+      expect(check.status, `Expected CWA ${ver} to warn, got: ${check.summary}`).toBe("warn");
+      expect(check.summary).toContain("below SlimCore Mac minimum");
+    }
+  });
+
+  it("parses both dotted (YY.M / YY.MM) and compact (YYMM) Citrix Workspace versions in engine analysis", () => {
+    const macNew = sampleReport();
+    macNew.localClient = { ...macNew.localClient, osName: "Darwin 25.0.0", citrixWorkspaceVersion: "26.09.0" };
+    expect(analyzeScanReport(macNew).priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(false);
+
+    const macOld = sampleReport();
+    macOld.localClient = { ...macOld.localClient, osName: "Darwin 24.0.0", citrixWorkspaceVersion: "24.10.0" };
+    expect(analyzeScanReport(macOld).priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(true);
+
+    const winOldSingleDigitMonth = sampleReport();
+    winOldSingleDigitMonth.localClient = {
+      ...winOldSingleDigitMonth.localClient,
+      osName: "Windows 11 Enterprise",
+      citrixWorkspaceVersion: "24.2.0.172",
+    };
+    expect(analyzeScanReport(winOldSingleDigitMonth).priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(true);
+
+    const winMinSingleDigitMonth = sampleReport();
+    winMinSingleDigitMonth.localClient = {
+      ...winMinSingleDigitMonth.localClient,
+      osName: "Windows 11 Enterprise",
+      citrixWorkspaceVersion: "24.9.0.10",
+    };
+    expect(analyzeScanReport(winMinSingleDigitMonth).priorityActions.some((a) => a.id === "ACT-CWA-VERSION")).toBe(false);
   });
 });

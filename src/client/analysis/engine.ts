@@ -9,9 +9,26 @@ import { DOC_LINKS, SATELLITE_ISP_PATTERNS, THRESHOLDS } from "../config";
 
 function parseYearMonthVersion(ver: string | null | undefined): number | null {
   if (!ver) return null;
-  const m = ver.match(/\b(2[0-9])\.?([0-1][0-9])\b/);
-  if (!m) return null;
-  return Number.parseInt(`${m[1]}${m[2]}`, 10);
+  const trimmed = ver.trim();
+  const dotted = trimmed.match(/^v?(\d{2})\.(\d{1,2})(?:[.\s-]|$)/i);
+  if (dotted) {
+    const year = Number.parseInt(dotted[1], 10);
+    const month = Number.parseInt(dotted[2], 10);
+    if (year >= 19 && year <= 99 && month >= 1 && month <= 12) {
+      return year * 100 + month;
+    }
+    return null;
+  }
+  const compact = trimmed.match(/^v?(\d{4})(?:[.\s-]|$)/i);
+  if (compact) {
+    const value = Number.parseInt(compact[1], 10);
+    const year = Math.floor(value / 100);
+    const month = value % 100;
+    if (year >= 19 && year <= 99 && month >= 1 && month <= 12) {
+      return value;
+    }
+  }
+  return null;
 }
 
 function summarizeProtocol(
