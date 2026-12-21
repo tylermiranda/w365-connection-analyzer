@@ -42,6 +42,7 @@ import {
   type CompanionUiState,
 } from "./ui/companion-panel";
 import { renderVerdictAndSchematic } from "./ui/path-map";
+import { createWalkthroughController, shouldAutoStartWalkthrough } from "./ui/walkthrough";
 
 interface AppState {
   theme: "light" | "dark";
@@ -104,6 +105,24 @@ const state: AppState = {
 
 let pollTimer: number | null = null;
 let toastTimer: number | null = null;
+
+function getSafeStorage(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+const walkthrough = createWalkthroughController({
+  storage: getSafeStorage(),
+  isScanRunning: () => state.isRunning,
+  onStartCheck: () => {
+    if (!state.isRunning) {
+      void runBrowserCheck();
+    }
+  },
+});
 
 function escapeHtml(s: string): string {
   return s
@@ -568,6 +587,7 @@ function render() {
           <span class="brand-tool">W365 Connection Analyzer</span>
         </div>
         <nav class="topbar-nav" aria-label="Primary links">
+          <button type="button" class="link-btn" id="btn-open-tour">Guide</button>
           <button type="button" class="link-btn" id="btn-open-privacy">Privacy</button>
           <a href="https://github.com/tylermiranda" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://www.linkedin.com/in/tyler-miranda-pro/" target="_blank" rel="noopener noreferrer">LinkedIn</a>
@@ -584,7 +604,7 @@ function render() {
 
     <main class="container">
       <section class="launch-section" aria-label="Connection test setup">
-        <div class="launch-grid">
+        <div class="launch-grid" data-tour-target="launch">
           <div>
             <h1 class="launch-headline">Verify your Cloud PC path before you connect.</h1>
             <p class="launch-sub">
@@ -725,6 +745,7 @@ function render() {
   `;
 
   wireEvents();
+  walkthrough.syncPosition();
 }
 
 function downloadFile(filename: string, content: string, mime: string) {
@@ -973,6 +994,10 @@ function wireEvents() {
     downloadFile("w365check-results.csv", buildChecksCsv(state.report, state.ai.redactAiAndShare), "text/csv");
   });
 
+  document.getElementById("btn-open-tour")?.addEventListener("click", () => {
+    walkthrough.start(0);
+  });
+
   // Privacy modal
   const openPrivacy = () => {
     (document.getElementById("privacy-dialog") as HTMLDialogElement | null)?.showModal();
@@ -987,6 +1012,10 @@ function wireEvents() {
 async function bootstrap() {
   applyTheme();
   render();
+
+  if (shouldAutoStartWalkthrough(window.location.hash, getSafeStorage())) {
+    window.requestAnimationFrame(() => walkthrough.start(0));
+  }
 
   // Fetch non-probing app health metadata (Turnstile sitekey + verified hashes)
   try {

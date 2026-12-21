@@ -55,7 +55,7 @@ export function renderAiAndExportCard(
         : "Draft IT / Firewall Ticket";
 
   return `
-    <section class="rail-card" aria-label="Diagnostic Assistant and Exports">
+    <section class="rail-card" id="assistant-section" data-tour-target="assistant" aria-label="Diagnostic Assistant and Exports">
       <div class="rail-head">
         <h3 class="rail-title">Diagnostic Assistant &amp; Exports</h3>
         ${

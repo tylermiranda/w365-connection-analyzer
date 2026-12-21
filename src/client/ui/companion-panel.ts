@@ -160,7 +160,7 @@ export function renderCompanionCard(
   const selectedSet = new Set(state.selectedPlugins);
 
   return `
-    <section class="rail-card" id="companion-section" aria-label="Deep Local Script">
+    <section class="rail-card" id="companion-section" data-tour-target="companion" aria-label="Deep Local Script">
       <div class="rail-head">
         <h3 class="rail-title">Deep Local Script</h3>
         <span class="sha-badge" title="SHA-256: ${escapeHtml(hash)}">SHA-256 ${escapeHtml(hash.slice(0, 8))}</span>

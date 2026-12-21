@@ -83,7 +83,7 @@ export function renderVerdictAndSchematic(
     : analysis?.citrixVerdict.transportLabel ?? "TCP+UDP 443 EDT / STUN";
 
   return `
-    <section class="verdict-sheet" aria-label="Readiness summary and dual-lane connection schematic">
+    <section class="verdict-sheet" data-tour-target="verdict" aria-label="Readiness summary and dual-lane connection schematic">
       <div class="verdict-top">
         <div class="verdict-summary">
           <div class="verdict-title-row">
