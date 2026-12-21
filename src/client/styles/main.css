@@ -1544,22 +1544,24 @@ dialog.deep-scan-dialog {
 
 .deep-scan-stepper {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: 1fr auto 1fr auto 1fr;
   align-items: center;
-  gap: 8px;
-  margin: 12px 0;
+  gap: 6px;
+  margin: 12px 0 14px;
 }
 
 .stepper-step {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  justify-content: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
   border: 1.5px solid var(--border);
   background: var(--well);
   text-align: left;
   cursor: pointer;
+  min-width: 0;
   transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
 
@@ -1579,13 +1581,13 @@ dialog.deep-scan-dialog {
 }
 
 .stepper-num {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
   flex-shrink: 0;
   background: var(--surface);
@@ -1600,27 +1602,23 @@ dialog.deep-scan-dialog {
   color: #ffffff;
 }
 
-.stepper-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
+[data-theme="dark"] .stepper-step.active .stepper-num,
+[data-theme="dark"] .stepper-num.done {
+  color: #09090b;
 }
 
 .stepper-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--ink);
-  line-height: 1.25;
-}
-
-.stepper-sub {
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.25;
+  line-height: 1.2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stepper-connector {
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--quiet);
   user-select: none;
@@ -1628,6 +1626,166 @@ dialog.deep-scan-dialog {
 
 .stepper-connector.done {
   color: var(--accent);
+}
+
+.deep-scan-flow-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.deep-scan-flow-card {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--well);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.deep-scan-flow-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: 13.5px;
+  color: var(--ink);
+}
+
+.deep-scan-flow-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.deep-scan-flow-badge.optional {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--muted);
+}
+
+.deep-scan-flow-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.deep-scan-trust-inline,
+.deep-scan-trust-compact {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--well);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.deep-scan-trust-inline strong,
+.deep-scan-trust-compact strong {
+  color: var(--ink);
+}
+
+.deep-scan-trust-inline .deep-scan-shield,
+.deep-scan-trust-compact .deep-scan-shield {
+  margin-top: 2px;
+}
+
+.deep-scan-live-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  padding: 4px 2px 2px;
+}
+
+.deep-scan-live-row.done {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.deep-scan-disclosures {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 10px;
+}
+
+.deep-scan-disclosure {
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--well);
+  font-size: 12.5px;
+  color: var(--muted);
+  overflow: hidden;
+}
+
+.deep-scan-disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  list-style: none;
+  user-select: none;
+}
+
+.deep-scan-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.deep-scan-disclosure-summary::before {
+  content: "\25B8";
+  font-size: 11px;
+  color: var(--quiet);
+  margin-right: 2px;
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+
+.deep-scan-disclosure[open] > .deep-scan-disclosure-summary::before {
+  transform: rotate(90deg);
+}
+
+.deep-scan-disclosure-summary > span:first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.deep-scan-disclosure-summary:hover {
+  color: var(--accent);
+}
+
+.deep-scan-disclosure-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.deep-scan-footer-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 
 .step-complete-banner {
@@ -1690,8 +1848,16 @@ dialog.deep-scan-dialog {
     grid-template-columns: 1fr;
   }
 
+  .stepper-step {
+    justify-content: flex-start;
+  }
+
   .stepper-connector {
     display: none;
+  }
+
+  .deep-scan-flow-grid {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -1794,8 +1960,10 @@ dialog.deep-scan-dialog {
 }
 
 .deep-scan-run {
-  border-top: 1px solid var(--border);
-  padding-top: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--well);
+  padding: 12px 14px;
 }
 
 .deep-scan-run-top {
@@ -2026,6 +2194,11 @@ dialog.deep-scan-dialog {
   }
 
   .deep-scan-footer {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+
+  .deep-scan-footer-actions {
     flex-direction: column-reverse;
     align-items: stretch;
   }

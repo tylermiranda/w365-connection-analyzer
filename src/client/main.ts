@@ -57,6 +57,7 @@ import {
   markDeepScanPromptSuppressed,
   renderDeepScanDialogInner,
   shouldOpenDeepScanPrompt,
+  type DeepScanModalStep,
   type DeepScanPromptUiState,
 } from "./ui/deep-scan-modal";
 import { renderFeedbackDialogInner, type FeedbackUiState } from "./ui/feedback-modal";
@@ -160,6 +161,7 @@ const state: AppState = {
   },
   deepScanPrompt: {
     open: false,
+    step: "overview",
     showSource: false,
     dontAskAgain: false,
     copiedTarget: null,
@@ -663,6 +665,7 @@ function startSessionPolling(sessionId: string) {
           state.companion.mergedNotice = `Merged ${incoming.checks.length} local checks (${passCount} passed).`;
           if (state.deepScanPrompt.open && !hasHostPayload && !state.companion.hostMerged) {
             // Keep modal open and seamlessly advance to Cloud PC / VDA Host Check with the same token
+            state.deepScanPrompt.step = "host";
             state.companion.osTab = "host";
             state.companion.sourceCode = null;
             state.deepScanPrompt.copiedTarget = null;
@@ -1421,7 +1424,7 @@ function wireEvents() {
     state.companion.sourceCode = null;
     void ensureCompanionSession({ startPolling: true });
     render();
-    openDeepScanDialog();
+    openDeepScanDialog("host");
   });
 
   document.getElementById("btn-add-browser-probes")?.addEventListener("click", () => {
@@ -1825,12 +1828,18 @@ function getOrCreateDeepScanDialog(): HTMLDialogElement {
   return dlg;
 }
 
-function openDeepScanDialog() {
+function openDeepScanDialog(initialStep: DeepScanModalStep = "overview") {
   state.deepScanPrompt.open = true;
+  state.deepScanPrompt.step = initialStep;
   state.deepScanPrompt.showSource = false;
   state.deepScanPrompt.dontAskAgain = false;
   state.deepScanPrompt.copiedTarget = null;
-  syncDeepScanDialog(true);
+  if (initialStep === "host") {
+    state.companion.osTab = "host";
+  } else if (state.companion.osTab === "host") {
+    state.companion.osTab = lastLocalOsTab;
+  }
+  syncDeepScanDialog(true, { resetScroll: true });
 }
 
 function closeDeepScanDialog() {
@@ -1850,9 +1859,14 @@ function closeDeepScanDialog() {
 function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean }) {
   const dlg = getOrCreateDeepScanDialog();
   const prevScrollTop = opts?.resetScroll ? 0 : dlg.scrollTop;
-  const prevManualOpen = Boolean(
-    dlg.querySelector<HTMLDetailsElement>(".deep-scan-manual")?.open,
-  );
+  const openDisclosures = new Set<string>();
+  if (!opts?.resetScroll) {
+    dlg.querySelectorAll<HTMLDetailsElement>("details[data-disclosure]").forEach((el) => {
+      if (el.open && el.dataset.disclosure) {
+        openDisclosures.add(el.dataset.disclosure);
+      }
+    });
+  }
 
   dlg.innerHTML = renderDeepScanDialogInner(
     state.deepScanPrompt,
@@ -1862,9 +1876,12 @@ function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean 
     state.netscalerFqdn,
   );
 
-  if (prevManualOpen) {
-    const manualDetails = dlg.querySelector<HTMLDetailsElement>(".deep-scan-manual");
-    if (manualDetails) manualDetails.open = true;
+  if (openDisclosures.size > 0) {
+    dlg.querySelectorAll<HTMLDetailsElement>("details[data-disclosure]").forEach((el) => {
+      if (el.dataset.disclosure && openDisclosures.has(el.dataset.disclosure)) {
+        el.open = true;
+      }
+    });
   }
 
   if (ensureOpen && !dlg.open) {
@@ -1907,6 +1924,35 @@ function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean 
     }
   };
 
+  const goToStep = (nextStep: DeepScanModalStep) => {
+    const stepChanged = state.deepScanPrompt.step !== nextStep;
+    state.deepScanPrompt.step = nextStep;
+    state.deepScanPrompt.copiedTarget = null;
+    if (stepChanged) {
+      state.deepScanPrompt.showSource = false;
+    }
+    if (nextStep === "host") {
+      const tabChanged = state.companion.osTab !== "host";
+      state.companion.osTab = "host";
+      if (tabChanged) state.companion.sourceCode = null;
+      void ensureCompanionSession({ startPolling: true });
+      render();
+      syncDeepScanDialog(false, { resetScroll: true });
+      return;
+    }
+    if (nextStep === "client") {
+      const tabChanged = state.companion.osTab !== lastLocalOsTab;
+      state.companion.osTab = lastLocalOsTab;
+      if (tabChanged) state.companion.sourceCode = null;
+      render();
+      syncDeepScanDialog(false, { resetScroll: true });
+      return;
+    }
+    if (stepChanged) {
+      syncDeepScanDialog(false, { resetScroll: true });
+    }
+  };
+
   dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-os]").forEach((btn) => {
     btn.addEventListener("click", () => {
       switchModalTab(btn.dataset.deepScanOs as CompanionTab, false);
@@ -1915,17 +1961,27 @@ function syncDeepScanDialog(ensureOpen: boolean, opts?: { resetScroll?: boolean 
 
   dlg.querySelectorAll<HTMLButtonElement>("[data-deep-scan-step]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const step = btn.dataset.deepScanStep;
-      switchModalTab(step === "host" ? "host" : lastLocalOsTab, true);
+      const step = btn.dataset.deepScanStep as DeepScanModalStep | undefined;
+      if (step === "overview" || step === "client" || step === "host") {
+        goToStep(step);
+      }
     });
   });
 
+  dlg.querySelector("#btn-deep-scan-start-client")?.addEventListener("click", () => {
+    goToStep("client");
+  });
+
+  dlg.querySelector("#btn-deep-scan-back-overview")?.addEventListener("click", () => {
+    goToStep("overview");
+  });
+
   dlg.querySelector("#btn-deep-scan-switch-host")?.addEventListener("click", () => {
-    switchModalTab("host", true);
+    goToStep("host");
   });
 
   dlg.querySelector("#btn-deep-scan-back-client")?.addEventListener("click", () => {
-    switchModalTab(lastLocalOsTab, true);
+    goToStep("client");
   });
 
   dlg.querySelector("#btn-deep-scan-import")?.addEventListener("click", () => {
@@ -2072,6 +2128,7 @@ function applyManualImportedReport(parsed: ScanReport, sourceLabel: string) {
     state.companion.clientCheckCount = parsed.checks.length;
     state.companion.mergedNotice = `Imported ${parsed.checks.length} local checks from ${sourceLabel}.`;
     if (state.deepScanPrompt.open && !state.companion.hostMerged) {
+      state.deepScanPrompt.step = "host";
       state.companion.osTab = "host";
       state.companion.sourceCode = null;
       state.deepScanPrompt.copiedTarget = null;

@@ -65,6 +65,7 @@ function makeCompanion(overrides: Partial<CompanionUiState> = {}): CompanionUiSt
 function makePrompt(overrides: Partial<DeepScanPromptUiState> = {}): DeepScanPromptUiState {
   return {
     open: true,
+    step: "overview",
     showSource: false,
     dontAskAgain: false,
     copiedTarget: null,
@@ -121,10 +122,10 @@ describe("Deep Scan Prompt Gating & Persistence", () => {
   });
 });
 
-describe("Deep Scan Prompt Rendering", () => {
-  it("renders candid transparency disclaimer, Windows script metadata, and one-liner", () => {
+describe("Deep Scan 3-Step Modal Rendering", () => {
+  it("renders Step 1 (Overview) explaining Client Device -> Cloud PC flow upfront without command clutter", () => {
     const html = renderDeepScanDialogInner(
-      makePrompt(),
+      makePrompt({ step: "overview" }),
       makeCompanion({ osTab: "windows" }),
       "all",
       "",
@@ -132,8 +133,50 @@ describe("Deep Scan Prompt Rendering", () => {
     );
 
     expect(html).toContain("Browser Scan Complete");
+    expect(html).toContain("Step 1 of 3");
+    expect(html).toContain('data-deep-scan-step="overview" aria-current="step"');
+    expect(html).toContain('data-deep-scan-step="client"');
+    expect(html).toContain('data-deep-scan-step="host"');
+    expect(html).toContain("Run on your Client Device");
+    expect(html).toContain("Run on your Cloud PC / VDA");
+    expect(html).toContain("We get it: running a script isn't ideal.");
+    expect(html).toContain('id="deep-scan-dont-ask"');
+    expect(html).toContain('id="btn-deep-scan-start-client"');
+    expect(html).toContain("Start: Client Device");
+    expect(html).not.toContain('id="deep-scan-cmd-text"');
+    expect(html).not.toContain("<pre class=\"script-preview");
+  });
+
+  it("reflects opt-out checkbox state on Step 1 (Overview)", () => {
+    const html = renderDeepScanDialogInner(
+      makePrompt({ step: "overview", dontAskAgain: true }),
+      makeCompanion(),
+      "all",
+      "",
+      "",
+    );
+
+    expect(html).toContain('id="deep-scan-dont-ask" checked');
+  });
+
+  it("renders Step 2 (Client Device) with compact disclaimer, Windows one-liner, and collapsed disclosures", () => {
+    const html = renderDeepScanDialogInner(
+      makePrompt({ step: "client" }),
+      makeCompanion({ osTab: "windows" }),
+      "all",
+      "",
+      "",
+    );
+
+    expect(html).toContain("Step 2 of 3");
+    expect(html).toContain('data-deep-scan-step="client" aria-current="step"');
     expect(html).toContain("running a script on your computer isn't ideal");
     expect(html).toContain("not doing anything nefarious");
+    expect(html).toContain("Paste into PowerShell (15-min live token included)");
+    expect(html).toContain("0123456789abcdef0123456789abcdef");
+    expect(html).toContain('<details class="deep-scan-disclosure" data-disclosure="trust">');
+    expect(html).toContain('<details class="deep-scan-disclosure" data-disclosure="token">');
+    expect(html).toContain('<details class="deep-scan-disclosure deep-scan-manual" data-disclosure="manual">');
     expect(html).toContain("Show exact script (w365check.ps1)");
     expect(html).toContain(SCRIPT_HASHES.ps1.slice(0, 8));
     expect(html).toContain(`${REPO_URL}/blob/main/public/scripts/w365check.ps1`);
@@ -142,16 +185,14 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain("-Token");
     expect(html).toContain("random temporary mailbox ID");
     expect(html).toContain("one-time write key");
-    expect(html).toContain("Cloud PC / VDA");
-    expect(html).toContain("Paste into PowerShell (15-min live token included)");
-    expect(html).toContain("0123456789abcdef0123456789abcdef");
-    expect(html).toContain('id="deep-scan-dont-ask"');
+    expect(html).toContain('id="btn-deep-scan-back-overview"');
+    expect(html).toContain('id="btn-deep-scan-switch-host"');
     expect(html).not.toContain("<pre class=\"script-preview");
   });
 
-  it("switches copy, hash, and GitHub link to macOS .sh when osTab is macos", () => {
+  it("switches Step 2 copy, hash, and GitHub link to macOS .sh when osTab is macos", () => {
     const html = renderDeepScanDialogInner(
-      makePrompt(),
+      makePrompt({ step: "client" }),
       makeCompanion({ osTab: "macos" }),
       "citrix",
       "company.cloud.com",
@@ -168,9 +209,9 @@ describe("Deep Scan Prompt Rendering", () => {
     expect(html).toContain("--workspace-fqdn company.cloud.com");
   });
 
-  it("renders escaped inline script source and full SHA-256 when showSource is enabled", () => {
+  it("opens trust disclosure and renders escaped inline script source when showSource is enabled", () => {
     const html = renderDeepScanDialogInner(
-      makePrompt({ showSource: true }),
+      makePrompt({ step: "client", showSource: true }),
       makeCompanion({
         osTab: "windows",
         sourceCode: 'Write-Host "<script>alert(1)</script> & ok"',
@@ -180,47 +221,50 @@ describe("Deep Scan Prompt Rendering", () => {
       "",
     );
 
+    expect(html).toContain('<details class="deep-scan-disclosure" data-disclosure="trust" open>');
     expect(html).toContain("Hide exact script (w365check.ps1)");
     expect(html).toContain(`SHA-256: ${SCRIPT_HASHES.ps1}`);
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt; &amp; ok");
     expect(html).not.toContain("<script>alert(1)</script>");
   });
 
-  it("renders live listening banner, copied states, and opt-out checkbox state", () => {
+  it("renders live listening indicator and copied button state on Step 2", () => {
     const html = renderDeepScanDialogInner(
-      makePrompt({ dontAskAgain: true, copiedTarget: "one-liner" }),
+      makePrompt({ step: "client", copiedTarget: "one-liner" }),
       makeCompanion({ polling: true }),
       "all",
       "",
       "",
     );
 
-    expect(html).toContain("Listening for client script upload");
+    expect(html).toContain("Listening for client upload");
     expect(html).toContain("Copied!");
-    expect(html).toContain('id="deep-scan-dont-ask" checked');
   });
 
-  it("renders Cloud PC / VDA (-HostMode) Step 2 in the 2-step stepper with corporate firewall manual import walkthrough", () => {
+  it("renders Step 3 (Cloud PC / VDA) with -HostMode command, client completion banner, and collapsed disclosures", () => {
     const html = renderDeepScanDialogInner(
-      makePrompt(),
+      makePrompt({ step: "host" }),
       makeCompanion({ osTab: "host", clientMerged: true, clientCheckCount: 14 }),
       "citrix",
       "",
       "",
     );
-    expect(html).toContain("1. Run on Client Device");
-    expect(html).toContain("2. Run on Cloud PC / VDA");
+
+    expect(html).toContain("Step 3 of 3");
+    expect(html).toContain('data-deep-scan-step="host" aria-current="step"');
     expect(html).toContain("Completed (14 checks)");
-    expect(html).toContain("Step 1 complete!");
-    expect(html).toContain("Now run this on your Cloud PC / VDA");
+    expect(html).toContain("Client scan complete!");
+    expect(html).toContain("Run inside your Cloud PC / VDA");
     expect(html).toContain("-HostMode -Profile Citrix");
     expect(html).toContain("Copy Cloud PC Command");
+    expect(html).toContain('<details class="deep-scan-disclosure" data-disclosure="host-info">');
+    expect(html).toContain('<details class="deep-scan-disclosure deep-scan-manual" data-disclosure="manual">');
     expect(html).toContain("Show exact script (w365check.ps1)");
-    expect(html).toContain("Corporate firewall or proxy blocking auto-upload?");
+    expect(html).toContain("Blocked by corporate firewall or want to import manually?");
     expect(html).toContain("w365check-host-results.json");
     expect(html).toContain("-NoUpload");
     expect(html).toContain('id="btn-deep-scan-import"');
-    expect(html).toContain("Back to Step 1 (Client Device)");
+    expect(html).toContain('id="btn-deep-scan-back-client"');
     expect(html).toContain("Done — View Results");
   });
 });
